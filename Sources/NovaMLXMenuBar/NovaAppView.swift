@@ -10,6 +10,8 @@ public enum AppPage: String, CaseIterable, Identifiable, Sendable {
     case status = "Status"
     case localInference = "Local Inference"   // was: models = "Models"
     case downloads = "Downloads"
+    case tokenhub = "Tokenhub"
+    case loadBalancers = "Load Balancers"
     case voiceClone = "Voice Clone"
     case videoSlice = "Video Slice"
     case talkingHead = "Talking Head"
@@ -27,6 +29,8 @@ public enum AppPage: String, CaseIterable, Identifiable, Sendable {
         case .status: return "gauge.with.dots.needle.bottom.50percent"
         case .localInference: return "cube.box"
         case .downloads: return "arrow.down.circle"
+        case .tokenhub: return "server.rack"
+        case .loadBalancers: return "scalemass"
         case .voiceClone: return "waveform.badge.microphone"
         case .videoSlice: return "film"
         case .talkingHead: return "person.crop.rectangle"
@@ -296,6 +300,11 @@ public struct NovaAppView: View {
         case .downloads:
             DownloadsPageView(appState: appState, inferenceService: inferenceService, modelManager: modelManager, memory: pageMemory.downloads)
                 .environmentObject(l10n)
+        case .tokenhub:
+            TokenhubPageView(appState: appState, memory: pageMemory.tokenhub)
+                .environmentObject(l10n)
+        case .loadBalancers:
+            LoadBalancersPageView(appState: appState, memory: pageMemory.loadBalancers)
         case .voiceClone:
             VoiceClonePageView(appState: appState, inferenceService: inferenceService, modelManager: modelManager, memory: pageMemory.voice)
                 .environmentObject(l10n)
@@ -331,6 +340,8 @@ public struct NovaAppView: View {
         case .cluster: return l10n.tr("app.cluster")
         case .localInference: return l10n.tr("app.local_inference")
         case .downloads: return l10n.tr("app.downloads")
+        case .tokenhub: return l10n.tr("app.tokenhub")
+        case .loadBalancers: return l10n.tr("app.load_balancers")
         case .voiceClone: return l10n.tr("app.voiceClone")
         case .videoSlice: return l10n.tr("app.videoSlice")
         case .talkingHead: return l10n.tr("app.talkingHead")

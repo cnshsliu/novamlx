@@ -13,6 +13,8 @@ final class PageMemoryBox {
     let talkingHead = TalkingHeadPageMemory()
     let requests = RequestLogPageMemory()
     let catalog = CatalogAdminPageMemory()
+    let tokenhub = TokenhubPageMemory()
+    let loadBalancers = LoadBalancerPageMemory()
     let apiKeys = APIKeysPageMemory()
     let cluster = ClusterPageMemory()
     let settings = SettingsPageMemory()
@@ -76,6 +78,27 @@ final class CatalogAdminPageMemory {
     var draft: CatalogDraft?
 }
 
+final class TokenhubPageMemory {
+    var keep = false
+    var selectedId: String?
+    var isCreatingNew = false
+    var panel: TokenhubPageView.RightPanelMode = .empty
+    var formName = ""
+    var formEndpoint = ""
+    var formApiKey = ""
+    var formRemoteModel = ""
+    var formEnabled = false
+    var formIsFree = false
+    var formSupportsResponses = false
+    var formTags = ""
+}
+
+final class LoadBalancerPageMemory {
+    var expandedId: UUID?
+    var creating = false
+    var editingId: UUID?
+}
+
 final class APIKeysPageMemory {
     var showCreateKeySheet = false
     var newKeyName = ""
@@ -122,4 +145,5 @@ final class SettingsPageMemory {
     var clusterStrategy = "minNodes"
     var clusterMinLayers = 32
     var clusterTransport = "tcp"
+    var tknetApiKey = ""
 }

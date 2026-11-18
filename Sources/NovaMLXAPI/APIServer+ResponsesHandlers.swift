@@ -43,8 +43,14 @@ extension NovaMLXAPIServer {
     ) async throws -> Response {
         var messages = mapResponsesInput(req)
 
-        if Self.isMovedToPeerGateway(req.model) {
-            return try Self.peerGatewayMovedResponse()
+        // Tokenhub routing
+        if TokenhubManager.shared.isTokenhubModel(req.model) {
+            let rawDict = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(req)) as? [String: Any]
+            return try await Self.handleTokenhubPassthrough(
+                modelName: req.model, rawBody: try JSONEncoder().encode(req),
+                path: "responses", inference: inference,
+                tag: rawDict?["tag"] as? String
+            )
         }
 
         // Resolve previous_response_id (or conversation.id alias): prepend stored messages

@@ -172,8 +172,8 @@ extension NovaMLXAPIServer {
             query: vendorOCRQuery(request),
             headerModel: request.headers[HTTPField.Name("X-Nova-Model")!]
         )
-        if Self.isMovedToPeerGateway(parsed.modelID) {
-            throw VendorOCRRouteError.unavailable(Self.peerGatewayMovedMessage)
+        if Self.isLBModel(parsed.modelID) || TokenhubManager.shared.isTokenhubModel(parsed.modelID) {
+            throw VendorOCRRouteError.unavailable("Vendor OCR routes need a local model id; lb: and tknet: models are not supported on this endpoint.")
         }
 
         NovaMLXLog.info("[API] POST \(request.uri.path) vendor=\(route.vendor.rawValue) product=\(route.product.rawValue) model=\(parsed.modelID)")
