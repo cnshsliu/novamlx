@@ -179,14 +179,29 @@ public final class TokenhubManager: @unchecked Sendable {
     /// session token; catalog providers with an empty key share the key
     /// of any provider on the same endpoint (one key per provider
     /// endpoint, not one key per model).
+    ///
+    /// A stored key that names an environment variable (all-uppercase,
+    /// e.g. `OPENROUTER_API_KEY`) is resolved via EnvKeyFile: the `env` file
+    /// in the Nova config dir first, then the process environment.
     public func effectiveApiKey(for provider: TokenhubProvider) -> String {
         if provider.tags.contains("managed") { return AuthCache.loadSession() ?? "" }
-        if !provider.apiKey.isEmpty { return provider.apiKey }
+        if !provider.apiKey.isEmpty { return resolveStoredKey(provider.apiKey, providerName: provider.name) }
         if isCatalog(provider) {
             let same = loadAll().first { $0.endpoint == provider.endpoint && !$0.apiKey.isEmpty }
-            if let same { return same.apiKey }
+            if let same { return resolveStoredKey(same.apiKey, providerName: same.name) }
         }
         return provider.apiKey
+    }
+
+    /// Literal keys pass through; environment-variable references resolve
+    /// from the env file / process environment. An unset reference yields
+    /// "" (no auth header) and a warning so the upstream 401 is explainable.
+    private func resolveStoredKey(_ stored: String, providerName: String) -> String {
+        if let resolved = EnvKeyFile.resolve(stored) { return resolved }
+        if EnvKeyFile.isReference(stored.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            log.warning("[Tokenhub] \(providerName): env var \(stored) is not set in \(EnvKeyFile.defaultURL.path) or the environment")
+        }
+        return ""
     }
 
     /// Synchronous subscription check (disk cache only, no network).

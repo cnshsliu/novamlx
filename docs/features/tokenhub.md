@@ -18,7 +18,7 @@
 | **透传** | 原样转发 body；只把 `model` 换成 `provider.remoteModel` |
 | **视觉后端** | 第一层：本地 VLM。第二层：provider 的 `anthropicEndpoint`（例如 GLM 的 anthropic-proxy）。第三层：`visionCompanionModel`。附带图像预处理与描述注入 |
 | **指标** | 成功数、请求数、平均延迟，按 provider 统计 |
-| **Key** | 托管 provider 用会话 token；BYO-key 用 `provider.apiKey` |
+| **Key** | 托管 provider 用会话 token；BYO-key 用 `provider.apiKey`，也可填环境变量名（见下） |
 | **Endpoint** | `anthropicEndpoint` 用于原生支持 Anthropic 格式的 provider |
 
 管理端可对 Tokenhub providers 做 CRUD、测试与指标查询。菜单栏有 Tokenhub 页：目录、CRUD、复制模型名、Play、端点测试。
@@ -46,6 +46,7 @@ curl http://localhost:6590/v1/chat/completions \
 - 发往 OpenAI 格式上游时，Anthropic `cache_control` 会被翻译桥丢掉，并打 `[WARN] [TokenhubBridge]`。见 [KV cache](kv-cache.md)。
 - 原生 Anthropic 上游会原样保留 body，并转发 `anthropic-version`；`anthropic-beta` 仅在客户端发送时转发。
 - 路由前缀是 `tknet:<provider-id>`。多成员分流用 `lb:<slug>`，不在 Tokenhub 前缀里完成。
+- **API Key 可以填环境变量名**（与 tknet-peer 同一约定）：以大写字母开头、其余只含大写字母/数字/下划线/连字符的值（如 `OPENROUTER_API_KEY`）被视为环境变量名，取 Key 时先读 `~/.nova/env` 文件（`KEY=VALUE` 格式，支持 `export` 前缀与引号），文件没有再读进程环境变量；文件里同名即优先（空值也算"已设置"，解析为未设置）。其余输入（`sk-…`、混合大小写等）按字面 Key 使用。表单会实时显示解析来源，未设置的环境变量名不能保存。
 
 ## Related
 

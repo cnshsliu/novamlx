@@ -209,6 +209,8 @@ struct TokenhubPageView: View {
     /// Example: "sk-abc123def456" → "sk-abc1*****456"
     /// Example: "ghp_x8z2mN4kR9" → "ghp_*****R9"
     private func maskApiKey(_ key: String) -> String {
+        // Environment-variable names are not secrets — show them as-is.
+        if EnvKeyFile.isReference(key) { return key }
         if key.count <= 7 { return String(repeating: "*", count: key.count) }
         let prefixLen = key.hasPrefix("sk-") ? 7 : 4
         let suffixLen = 3
@@ -864,6 +866,17 @@ struct TokenhubPageView: View {
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
                     }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Enter an environment variable name, or paste an API key.")
+                        Text("A variable name starts with an uppercase letter; the rest may only be uppercase letters, digits, underscores, or hyphens. Example: OPENROUTER_API_KEY.")
+                        Text("It is read from \(EnvKeyFile.defaultURL.path) first, then from the process environment. Anything else is used as the API key itself.")
+                    }
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    EnvKeyStatus(raw: formApiKey)
                 }
 
                 // Tags
@@ -1198,6 +1211,13 @@ struct TokenhubPageView: View {
         let trimmedRemoteModel = formRemoteModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedTags = formTags.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        // An env-var reference must resolve before saving (same rule as
+        // tknet-peer): otherwise the provider would silently send no key.
+        if EnvKeyFile.isReference(trimmedApiKey), EnvKeyFile.resolve(trimmedApiKey) == nil {
+            saveError = "\(trimmedApiKey) is not set in \(EnvKeyFile.defaultURL.path) or the environment"
+            return
+        }
+
         let provider = TokenhubProvider(
             name: trimmedName,
             endpoint: trimmedEndpoint,
@@ -1357,13 +1377,8 @@ struct TokenhubPageView: View {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 30
         // Cloud-managed providers (tagged "managed") inherit the session token;
-        // all others use their own API key.
-        let effectiveKey: String
-        if provider.tags.contains("managed") {
-            effectiveKey = AuthCache.loadSession() ?? ""
-        } else {
-            effectiveKey = provider.apiKey
-        }
+        // all others use their own API key (env-var references resolved).
+        let effectiveKey = TokenhubManager.shared.effectiveApiKey(for: provider)
         if !effectiveKey.isEmpty {
             request.setValue("Bearer \(effectiveKey)", forHTTPHeaderField: "Authorization")
         }
@@ -1386,7 +1401,7 @@ struct TokenhubPageView: View {
     private func queryModels() {
         isQueryingModels = true
         queryError = nil
-        let key = formApiKey
+        let key = EnvKeyFile.resolve(formApiKey) ?? ""
         Task {
             guard let url = EndpointNormalizer.url(endpoint: formEndpoint, suffix: "models") else {
                 await MainActor.run {
@@ -1436,7 +1451,7 @@ struct TokenhubPageView: View {
     private func testProviderEndpoint() {
         testEndpointRunning = true
         testEndpointResult = nil
-        let key = formApiKey
+        let key = EnvKeyFile.resolve(formApiKey) ?? ""
         Task {
             guard let url = EndpointNormalizer.url(endpoint: formEndpoint, suffix: "models") else {
                 await MainActor.run { testEndpointResult = "Invalid URL"; testEndpointRunning = false }
@@ -1550,5 +1565,47 @@ struct TokenhubPageView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - EnvKeyStatus
+
+/// Live reading of the API-key field. An environment-variable name shows
+/// where its value comes from (env file or process), or a red warning when
+/// unset. Literal keys show nothing. Mirrors tknet-peer's FactoryForm.
+private struct EnvKeyStatus: View {
+    let raw: String
+
+    var body: some View {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            EmptyView()
+        } else if EnvKeyFile.isReference(trimmed) {
+            if let hit = EnvKeyFile.lookup(trimmed) {
+                let label = hit.origin == .file
+                    ? "Read from the env file for \(trimmed):"
+                    : "Read from the environment variable \(trimmed):"
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label)
+                        .foregroundColor(.secondary)
+                    Text(mask(hit.value))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(NovaTheme.Colors.statusOK)
+                }
+                .font(.system(size: 10))
+            } else {
+                Text("\(trimmed) is not set in \(EnvKeyFile.defaultURL.path) or the environment.")
+                    .font(.system(size: 10))
+                    .foregroundColor(NovaTheme.Colors.statusError)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            EmptyView()
+        }
+    }
+
+    private func mask(_ key: String) -> String {
+        guard key.count > 10 else { return String(repeating: "*", count: key.count) }
+        return "\(key.prefix(4))\(String(repeating: "*", count: min(key.count - 7, 12)))\(key.suffix(3))"
     }
 }

@@ -60,8 +60,7 @@ extension NovaMLXAPIServer {
         // Single-attempt passthrough. LB-style multi-provider dispatch lives in LBProxy
         // (invoked via `lb:<slug>` upstream); this handler is for `tknet:<provider-name>`.
         func effectiveApiKey(_ p: TokenhubProvider) -> String {
-            if p.tags.contains("managed") { return AuthCache.loadSession() ?? "" }
-            return p.apiKey
+            TokenhubManager.shared.effectiveApiKey(for: p)
         }
 
         // Convert Responses API request → Chat Completions request
