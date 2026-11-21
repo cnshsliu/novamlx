@@ -140,7 +140,10 @@ public final class ThinkingBudgetProcessor: LogitProcessor, @unchecked Sendable 
             return
         case .active:
             if closeTokenIds.contains(tokenId) {
-                enterResponsePhase()
+                // Organic close: the model chose to answer, and a short answer
+                // ("4") must be allowed to end. Holding EOS here pushed Phai /
+                // Qwen3.5 past its natural stop into repetition up to max_tokens.
+                state = .closed
                 return
             }
             if generated >= budget {

@@ -177,6 +177,26 @@ struct ThinkingBudgetProcessorTests {
         #expect(argmaxId(after) == eosId, "EOS allowed after min response tokens")
     }
 
+    @Test("Organic close does not hold EOS, so a short answer can stop")
+    func organicCloseAllowsImmediateEos() {
+        let eosId = 9
+        let proc = ThinkingBudgetProcessor(
+            budget: 100,
+            closeTokenIds: [42],
+            eosTokenIds: [eosId],
+            minResponseTokens: 24
+        )
+        proc.prompt(MLXArray(0))
+        for _ in 0..<5 { proc.didSample(token: MLXArray(7)) }
+        proc.didSample(token: MLXArray(42))
+        #expect(proc.summary.closed == true)
+        #expect(proc.isConstraining == false)
+
+        proc.didSample(token: MLXArray(4)) // "4"
+        let out = proc.process(logits: logits(vocabSize: 50, winnerId: eosId))
+        #expect(argmaxId(out) == eosId, "organic close must let the model end a 1-token answer")
+    }
+
     // MARK: - Vocab-size mismatches
 
     @Test("Close token id outside vocab: graceful no-op + warning")
