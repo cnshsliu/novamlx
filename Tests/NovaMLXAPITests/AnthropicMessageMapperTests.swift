@@ -311,4 +311,28 @@ struct AnthropicMessageMapperTests {
         // ChatMessage has no isError field — this information is lost
         // When tool-fidelity work is scheduled, add isError to ChatMessage and wire it through
     }
+
+    @Test("User image blocks map to ChatMessage.images")
+    func testUserImageBlocksMapToImages() throws {
+        let json = """
+        {
+            "model": "test-model",
+            "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "What is this?"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}},
+                    {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
+                ]}
+            ]
+        }
+        """.data(using: .utf8)!
+
+        let req = try JSONDecoder().decode(AnthropicRequest.self, from: json)
+        let result = try mapAnthropicMessages(req.messages, system: req.system)
+
+        #expect(result.count == 1)
+        #expect(result[0].content == "What is this?")
+        #expect(result[0].images == ["data:image/jpeg;base64,AAAA", "https://example.com/a.png"])
+    }
 }

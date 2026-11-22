@@ -170,6 +170,7 @@ public final class InferenceService: @unchecked Sendable {
     public func generate(_ request: InferenceRequest) async throws -> InferenceResult {
         let resolvedId = settingsManager.resolveModelId(request.model)
         try Self.rejectMtpAsChat(resolvedId)
+        try rejectImagesForTextOnlyModel(request, modelId: resolvedId)
         let settings = settingsManager.getSettings(resolvedId)
         var finalRequest = settings.applySamplingOverrides(to: request)
         finalRequest = finalRequest.replacing(model: resolvedId)
@@ -268,6 +269,11 @@ public final class InferenceService: @unchecked Sendable {
                     throwing: NovaMLXError.unsupportedModel(
                         "MTP draft head cannot be used as a chat model: \(resolvedId)"))
             }
+        }
+        do {
+            try rejectImagesForTextOnlyModel(request, modelId: resolvedId)
+        } catch {
+            return AsyncThrowingStream { $0.finish(throwing: error) }
         }
         let settings = settingsManager.getSettings(resolvedId)
         var finalRequest = settings.applySamplingOverrides(to: request)
@@ -717,6 +723,26 @@ public final class InferenceService: @unchecked Sendable {
             NovaMLXLog.info("[TIE] Auto-converting '\(modelId)' before load (model larger than GPU budget)")
             try await TieConversionBroker.shared.convert(modelId: modelId, at: url)
         }
+    }
+
+    /// A text-only model fed image parts renders the template's image
+    /// placeholders with no pixels behind them, and describes an image it
+    /// never saw. Refuse instead. An unknown type (not loaded yet) passes.
+    private func rejectImagesForTextOnlyModel(_ request: InferenceRequest, modelId: String) throws {
+        let type = engine.getContainer(for: modelId)?.config.modelType ?? workerModelTypes[modelId]
+        if let error = Self.textOnlyImageError(request, modelId: modelId, modelType: type) {
+            NovaMLXLog.warning("[Route] \(modelId): rejected request with image input (model type \(type?.rawValue ?? "?"), no vision encoder)")
+            throw error
+        }
+    }
+
+    static func textOnlyImageError(_ request: InferenceRequest, modelId: String, modelType: ModelType?) -> NovaMLXError? {
+        guard modelType == .llm else { return nil }
+        let imageCount = request.messages.reduce(0) { $0 + ($1.images?.count ?? 0) }
+        guard imageCount > 0 else { return nil }
+        return .unsupportedModel(
+            "Model '\(modelId)' is text-only and cannot read images (\(imageCount) image part\(imageCount == 1 ? "" : "s") in the request). Remove the images or use a vision model."
+        )
     }
 
     private static func rejectMtpAsChat(_ modelId: String) throws {

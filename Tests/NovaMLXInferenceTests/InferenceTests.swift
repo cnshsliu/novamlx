@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import NovaMLXCore
 @testable import NovaMLXInference
 
 @Suite("InferenceService Tests")
@@ -129,5 +130,27 @@ struct InferenceServiceTests {
         )
         #expect(keep.contains("mlx-community/DeepSeek-V4.1-Flash-MLX-2bit"))
         #expect(keep.contains("mlx-community/DeepSeek-V4.1-Flash-DSpark-drafter"))
+    }
+}
+
+@Suite("Text-only image guard")
+struct TextOnlyImageGuardTests {
+    private func request(images: [String]?) -> InferenceRequest {
+        InferenceRequest(model: "m", messages: [ChatMessage(role: .user, content: "what is this", images: images)])
+    }
+
+    @Test("LLM with an image part is refused")
+    func llmWithImageRejected() {
+        let error = InferenceService.textOnlyImageError(request(images: ["data:image/png;base64,AA=="]), modelId: "m", modelType: .llm)
+        #expect(error != nil)
+    }
+
+    @Test("VLM, unknown type, and text-only requests pass")
+    func othersPass() {
+        let img = request(images: ["data:image/png;base64,AA=="])
+        #expect(InferenceService.textOnlyImageError(img, modelId: "m", modelType: .vlm) == nil)
+        #expect(InferenceService.textOnlyImageError(img, modelId: "m", modelType: nil) == nil)
+        #expect(InferenceService.textOnlyImageError(request(images: nil), modelId: "m", modelType: .llm) == nil)
+        #expect(InferenceService.textOnlyImageError(request(images: []), modelId: "m", modelType: .llm) == nil)
     }
 }

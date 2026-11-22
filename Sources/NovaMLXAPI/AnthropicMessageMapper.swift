@@ -92,8 +92,32 @@ private func mapSingleAnthropicMessage(_ msg: AnthropicMessage) throws -> [ChatM
     let textContent = textBlocks.compactMap { $0.text }.joined()
     let thinkingContent = thinkingBlocks.compactMap { $0.thinking }.joined()
     let content = [textContent, thinkingContent].filter { !$0.isEmpty }.joined(separator: "\n")
+    let images = blocks.filter { $0.type == "image" }.compactMap { anthropicImageURL($0.source) }
 
-    return [ChatMessage(role: role, content: content.isEmpty ? nil : content)]
+    return [ChatMessage(
+        role: role,
+        content: content.isEmpty ? nil : content,
+        images: images.isEmpty ? nil : images
+    )]
+}
+
+/// Anthropic image `source` → the URL form `ChatMessage.images` carries:
+/// `{type:"base64", media_type, data}` becomes a data URL, `{type:"url", url}`
+/// passes through. Other source kinds return nil.
+func anthropicImageURL(_ source: AnyCodable?) -> String? {
+    guard case .dictionary(let src)? = source, case .string(let kind)? = src["type"] else { return nil }
+    switch kind {
+    case "base64":
+        guard case .string(let data)? = src["data"], !data.isEmpty else { return nil }
+        var mediaType = "image/png"
+        if case .string(let m)? = src["media_type"] { mediaType = m }
+        return "data:\(mediaType);base64,\(data)"
+    case "url":
+        guard case .string(let url)? = src["url"], !url.isEmpty else { return nil }
+        return url
+    default:
+        return nil
+    }
 }
 
 /// Extract text content from a tool_result block.
