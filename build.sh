@@ -77,19 +77,35 @@ if [ "${1:-}" = "test" ]; then
 		fi
 	}
 
+	# codesign treats every file in Contents/MacOS as nested code. An
+	# unsigned mlx.metallib left there makes the next relink of that bundle
+	# fail ("code object is not signed at all"). The copy only lives while
+	# the tests run: strip before the build and again on exit.
+	remove_metallib_from_xctests() {
+		local dir bundle
+		while IFS= read -r dir; do
+			[ -d "$dir" ] || continue
+			for bundle in "$dir"/*.xctest; do
+				rm -f "$bundle/Contents/MacOS/mlx.metallib"
+			done
+		done < <(xctest_product_dirs)
+	}
+
 	METALLIB_SRC="$(resolve_metallib || true)"
 	if [ -n "$METALLIB_SRC" ] && [ -f "$METALLIB_SRC" ] && [ ! "$METALLIB_SRC" -ef "$METALLIB" ]; then
 		mkdir -p "$(dirname "$METALLIB")"
 		cp "$METALLIB_SRC" "$METALLIB"
 		METALLIB_SRC="$METALLIB"
 	fi
+	remove_metallib_from_xctests
+	TMPDIR_BUILD=""
+	trap '[ -n "$TMPDIR_BUILD" ] && rm -rf "$TMPDIR_BUILD"; remove_metallib_from_xctests' EXIT
 
 	# Generated kernels only. A normal ./build.sh writes the full library
 	# to $METALLIB; this runs when that file is not already on disk.
 	if [ ! -f "$METALLIB" ] && [ -d "vendors/mlx-swift/Source/Cmlx/mlx-generated/metal" ]; then
 		echo "→ Compiling MLX Metal shaders for tests..."
 		TMPDIR_BUILD=$(mktemp -d)
-		trap "rm -rf $TMPDIR_BUILD" EXIT
 		( cd "vendors/mlx-swift/Source/Cmlx/mlx-generated/metal" && \
 		  find . -name "*.metal" | while read f; do
 			  base=$(basename "$f" .metal)
@@ -112,7 +128,10 @@ if [ "${1:-}" = "test" ]; then
 		echo "→ warning: mlx.metallib not found; MLX tests may abort" >&2
 	fi
 
-	exec swift test --skip-build "$@"
+	# No exec: the EXIT trap must run after the tests to strip the copies.
+	set +e
+	swift test --skip-build "$@"
+	exit $?
 fi
 
 # Strip --restart so it is not forwarded to `swift build`.
