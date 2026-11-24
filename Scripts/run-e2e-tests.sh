@@ -48,11 +48,7 @@ echo -e "${GREEN}Server is alive${NC}" | tee -a "$LOG_FILE"
 
 # ─── List loaded models ───
 MODELS=$(curl -sf "$API_BASE/v1/models" -H "$AUTH" 2>/dev/null || echo '{"data":[]}')
-MODEL_LIST=$(echo "$MODELS" | python3 -c "
-import sys, json
-ids = [m['id'] for m in json.load(sys.stdin).get('data', [])]
-print('\n'.join(ids) if ids else 'NO_MODELS_LOADED')
-" 2>/dev/null || echo "PARSE_ERROR")
+MODEL_LIST=$(echo "$MODELS" | jq -r '[.data[]?.id] | if length > 0 then join("\n") else "NO_MODELS_LOADED" end' 2>/dev/null || echo "PARSE_ERROR")
 
 {
     echo "Loaded models:"

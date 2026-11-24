@@ -59,16 +59,7 @@ echo -e "  ${GREEN}✓${NC} Claude Code: $(claude --version 2>/dev/null | head -
 NOVA_URL="$NOVA_HOST:$NOVA_PORT"
 
 # Read API key from ~/.nova/config.json
-NOVA_API_KEY=$(python3 -c "
-import json, pathlib
-cfg = pathlib.Path.home() / '.nova' / 'config.json'
-if cfg.exists():
-    with open(cfg) as f:
-        keys = json.load(f).get('server', {}).get('apiKeys', [])
-    print(keys[0] if keys else '')
-else:
-    print('')
-" 2>/dev/null)
+NOVA_API_KEY=$(jq -r '.server.apiKeys[0] // ""' "$HOME/.nova/config.json" 2>/dev/null || echo "")
 
 if [ -z "$NOVA_API_KEY" ]; then
     echo -e "${RED}ERROR: No API key found in ~/.nova/config.json${NC}"
@@ -76,10 +67,7 @@ if [ -z "$NOVA_API_KEY" ]; then
 fi
 
 MODELS_RESP=$(curl -sf -H "Authorization: Bearer $NOVA_API_KEY" "$NOVA_URL/v1/models" 2>/dev/null || echo '{"data":[]}')
-MODELS_COUNT=$(echo "$MODELS_RESP" | python3 -c "
-import sys,json
-print(len(json.load(sys.stdin).get('data',[])))
-" 2>/dev/null || echo "0")
+MODELS_COUNT=$(echo "$MODELS_RESP" | jq '.data // [] | length' 2>/dev/null || echo "0")
 
 if [ "$MODELS_COUNT" = "0" ]; then
     echo -e "${RED}ERROR: NovaMLX not responding or no models loaded.${NC}"
@@ -89,20 +77,12 @@ fi
 echo -e "  ${GREEN}✓${NC} NovaMLX: $MODELS_COUNT model(s) at $NOVA_URL"
 
 # Check requested model is loaded
-MODEL_LOADED=$(echo "$MODELS_RESP" | python3 -c "
-import sys,json
-ids=[m['id'] for m in json.load(sys.stdin).get('data',[])]
-print('yes' if '$MODEL' in ids else 'no')
-" 2>/dev/null || echo "no")
+MODEL_LOADED=$(echo "$MODELS_RESP" | jq -r --arg m "$MODEL" 'if any(.data[]?; .id == $m) then "yes" else "no" end' 2>/dev/null || echo "no")
 
 if [ "$MODEL_LOADED" = "no" ]; then
     echo -e "${YELLOW}WARNING: Model '$MODEL' not loaded in NovaMLX.${NC}"
     echo "  Available:"
-    echo "$MODELS_RESP" | python3 -c "
-import sys,json
-for m in json.load(sys.stdin).get('data',[]):
-    print(f'    - {m[\"id\"]}')
-" 2>/dev/null
+    echo "$MODELS_RESP" | jq -r '.data[]?.id | "    - \(.)"' 2>/dev/null
     echo ""
     read -p "  Continue anyway? [y/N] " -n 1 -r
     echo

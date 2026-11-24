@@ -153,7 +153,7 @@ if echo "$LOAD_RESULT" | grep -q '"loaded":true'; then
     log_info "Model loaded successfully!"
 else
     log_error "Model load FAILED. Response:"
-    echo "$LOAD_RESULT" | python3 -m json.tool 2>/dev/null || echo "$LOAD_RESULT"
+    echo "$LOAD_RESULT" | jq . 2>/dev/null || echo "$LOAD_RESULT"
     log_error ""
     log_error "This looks like the pre-quantized weight crash (see PATCHES.md)."
     log_error "Patches may have been lost or upstream hasn't fixed it yet."
@@ -182,11 +182,11 @@ CHAT_RESULT=$(curl -s -X POST "http://127.0.0.1:$API_PORT/v1/chat/completions" \
 
 if echo "$CHAT_RESULT" | grep -q '"choices"'; then
     log_info "Chat completion succeeded!"
-    CONTENT=$(echo "$CHAT_RESULT" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['choices'][0]['message']['content'][:80])" 2>/dev/null || echo "(could not parse)")
+    CONTENT=$(echo "$CHAT_RESULT" | jq -r ".choices[0].message.content[:80]" 2>/dev/null || echo "(could not parse)")
     log_info "  Response preview: $CONTENT"
 else
     log_error "Chat completion FAILED. Response:"
-    echo "$CHAT_RESULT" | python3 -m json.tool 2>/dev/null || echo "$CHAT_RESULT"
+    echo "$CHAT_RESULT" | jq . 2>/dev/null || echo "$CHAT_RESULT"
     log_error ""
     log_error "Model loaded but generation failed. Check logs:"
     log_error "  tail -50 $LOG"

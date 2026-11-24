@@ -67,7 +67,7 @@ fi
 AUTH="${AUTH:-abcd1234}"
 MODEL="${MODEL:-mlx-community/gemma-4-26b-a4b-it-4bit}"
 models=$(curl -sf "http://127.0.0.1:$TEST_PORT/v1/models" -H "Authorization: Bearer $AUTH" 2>/dev/null || echo '{"data":[]}')
-has_model=$(echo "$models" | python3 -c "import json,sys; d=json.load(sys.stdin); print('$MODEL' in [m['id'] for m in d.get('data',[])])" 2>/dev/null || echo False)
+has_model=$(echo "$models" | jq -r --arg m "$MODEL" 'if any(.data[]?; .id == $m) then "True" else "False" end' 2>/dev/null || echo False)
 
 if [ "$has_model" != "True" ]; then
     echo "  Loading $MODEL..."
@@ -77,7 +77,7 @@ if [ "$has_model" != "True" ]; then
     echo "  Waiting for model to load..."
     for i in $(seq 1 60); do
         has_model=$(curl -sf "http://127.0.0.1:$TEST_PORT/v1/models" -H "Authorization: Bearer $AUTH" | \
-            python3 -c "import json,sys; d=json.load(sys.stdin); print('$MODEL' in [m['id'] for m in d.get('data',[])])" 2>/dev/null || echo False)
+            jq -r --arg m "$MODEL" 'if any(.data[]?; .id == $m) then "True" else "False" end' 2>/dev/null || echo False)
         if [ "$has_model" = "True" ]; then
             echo "  Model loaded!"
             break
