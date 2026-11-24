@@ -28,20 +28,12 @@ section() {
     echo "========================================================================"
 }
 
-# Quick JSON value extractor via python — takes a JSON path like "choices.0.message.content"
+# Quick JSON value extractor via jq — takes a JSON path like "choices.0.message.content"
 json_get() {
     local body="$1" path="$2"
-    python3 -c "
-import json,sys
-d = json.loads('''$body''')
-cur = d
-for part in '$path'.split('.'):
-    if part.isdigit():
-        cur = cur[int(part)]
-    else:
-        cur = cur.get(part, '')
-print(cur if cur is not None else '')
-" 2>/dev/null
+    jq -r --arg p "$path" \
+        'getpath($p | split(".") | map(if test("^[0-9]+$") then tonumber else . end)) // ""' \
+        <<< "$body" 2>/dev/null
 }
 
 # Status code from curl's `-w` extension (we write '%{http_code}' to the last line)
@@ -69,9 +61,9 @@ else
 fi
 
 MODELS=$(curl -sS -m 5 "$BASE/models" "${AUTH[@]}" 2>&1)
-# Use python to parse JSON — `grep` would miss the model because JSON encodes
+# Use jq to parse JSON — `grep` would miss the model because JSON encodes
 # `/` as `\/` in string values.
-if python3 -c "import json,sys; d=json.loads(sys.stdin.read()); sys.exit(0 if any(m['id']=='$MODEL' for m in d.get('data',[])) else 1)" <<< "$MODELS"; then
+if jq -e --arg m "$MODEL" 'any(.data[]?; .id == $m)' <<< "$MODELS" >/dev/null 2>&1; then
     echo "  ✅ model loaded: $MODEL"
 else
     echo "  ❌ model not listed: $MODEL"
@@ -134,7 +126,7 @@ if [ "$CODE" = "200" ] \
    && echo "$CONTENT" | grep -q '"' \
    && echo "$CONTENT" | grep -qv '^[[:space:]]*$'; then
     # Try to validate it parses as JSON and contains "x"
-    if echo "$CONTENT" | python3 -c "import json,sys; d=json.load(sys.stdin); assert 'x' in d" 2>/dev/null; then
+    if echo "$CONTENT" | jq -e 'has("x")' >/dev/null 2>&1; then
         echo "  ✅ PASS — schema-conformant JSON in message.content"; PASS=$((PASS+1))
     else
         echo "  ⚠️  PARTIAL — content is non-empty but doesn't parse as schema-conformant JSON"; FAIL=$((FAIL+1))
