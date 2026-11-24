@@ -24,7 +24,7 @@ This document tracks all patches applied to external MLX libraries that NovaMLX 
 
 **File:** `vendors/mlx-swift/Source/Cmlx/mlx/mlx/backend/metal/device.cpp` (also `.build/checkouts/mlx-swift` when that tree exists)
 
-**Script:** `Scripts/patch-mlx-metal-stream.py`, run from `./build.sh`.
+**Script:** `Scripts/patch-mlx-metal-stream.swift`, run from `./build.sh`.
 
 **Problem:** `get_command_encoder` throws `There is no Stream(gpu, N) in current thread` when the stream index was allocated by `new_stream` on another pthread. Mac `f58e0b1` kept load and the GLM prompt on `Stream(Device(gpu, 0), 0)` and still died in chat on `Stream(gpu, 17)`.
 

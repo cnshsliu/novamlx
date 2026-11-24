@@ -1,0 +1,28 @@
+// NOVAMLX_DFLASH_HOOK
+extension Qwen35TextModel {
+    public var novamlxDFlashEmbedding: Embedding { dflashEmbedding }
+
+    public func novamlxDFlashLmHead(_ hidden: MLXArray) -> MLXArray {
+        dflashLmHead(hidden)
+    }
+
+    public func novamlxDFlashVerify(
+        _ tokens: MLXArray, cache: [KVCache]?, tapLayerIds: [Int]
+    ) -> (logits: MLXArray, fused: MLXArray) {
+        dflashVerify(tokens, cache: cache, tapLayerIds: tapLayerIds)
+    }
+}
+
+extension Qwen35Model {
+    public var novamlxDFlashEmbedding: Embedding { dflashEmbedding }
+
+    public func novamlxDFlashLmHead(_ hidden: MLXArray) -> MLXArray {
+        dflashLmHead(hidden)
+    }
+
+    public func novamlxDFlashVerify(
+        _ tokens: MLXArray, cache: [KVCache]?, tapLayerIds: [Int]
+    ) -> (logits: MLXArray, fused: MLXArray) {
+        dflashVerify(tokens, cache: cache, tapLayerIds: tapLayerIds)
+    }
+}

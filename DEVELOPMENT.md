@@ -180,8 +180,8 @@ Sources/
 └── NovaMLXUtils/          # Logging, monitoring
 Tests/                     # 7 test targets
 Scripts/
-├── patch-mlx-complex.py   # MLX compatibility patches
-├── patch-fused-sdpa.py    # Fused SDPA kernel injection
+├── patch-mlx-metal-stream.swift      # MLX Metal stream patch
+├── install-dflash-hooks.swift        # DFlash hooks for mlx-swift-lm
 ├── package-dmg.sh         # DMG packaging
 └── cli-placeholder.swift  # Legacy placeholder
 ```

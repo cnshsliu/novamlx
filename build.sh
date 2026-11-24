@@ -202,33 +202,25 @@ sync_applications_copy() {
 # Resolve first (no compilation)
 swift package resolve 2>/dev/null || true
 
-# Apply dependency patches if needed
-if [ -d .build/checkouts/mlx-swift ] && ! grep -q "NOVAMLX_PATCHED" .build/checkouts/mlx-swift/Source/Cmlx/include/mlx/c/array.h 2>/dev/null; then
-	echo "→ Applying mlx-swift dependency patch..."
-	python3 Scripts/patch-mlx-complex.py
-fi
+# Dependency patches are Swift scripts (no Python). mlx-swift and mlx-swift-lm
+# are local path packages, so the old .build/checkouts complex64 and fused-SDPA
+# patches no longer have a target and were removed.
 
 # Stream(gpu, N) encoders are thread-local. Chat eval must install a missing
 # encoder on the MLX pthread instead of aborting. No-op when vendors is absent.
 echo "→ Applying MLX Metal stream registration patch..."
-python3 Scripts/patch-mlx-metal-stream.py
-
-# Apply fused quantized SDPA patch to mlx-swift-lm
-if [ -d .build/checkouts/mlx-swift-lm ] && ! grep -q "NOVAMLX_FUSED_SDPA_PATCHED" .build/checkouts/mlx-swift-lm/Libraries/MLXLMCommon/AttentionUtils.swift 2>/dev/null; then
-	echo "→ Applying fused quantized SDPA patch..."
-	python3 Scripts/patch-fused-sdpa.py
-fi
+swift Scripts/patch-mlx-metal-stream.swift
 
 # DFlash2 target taps. Upstream mlx-swift-lm has no DFlashTarget; the local
 # fork already verifies on the text model. Hooks are skipped when present.
 if [ -d mlx-swift-lm ]; then
-	python3 Scripts/install-dflash-hooks.py mlx-swift-lm
+	swift Scripts/install-dflash-hooks.swift mlx-swift-lm
 fi
 
 # Profiler otherwise pulls github.com/ml-explore/mlx-swift beside vendors/mlx-swift.
 if [ -f vendors/flux-2-swift-mlx/Package.swift ] && ! grep -q "NOVAMLX_PROFILER_MLX_PATH" vendors/flux-2-swift-mlx/Package.swift 2>/dev/null; then
 	echo "→ Pointing swift-mlx-profiler at vendors/mlx-swift..."
-	python3 Scripts/patch-mlx-profiler-identity.py
+	swift Scripts/patch-mlx-profiler-identity.swift
 fi
 
 # Compile MLX Metal shaders if metallib is missing

@@ -1,0 +1,76 @@
+// NOVAMLX_DFLASH_HOOK
+extension Qwen35TextModelInner {
+    func novamlxDFlashForward(
+        _ inputs: MLXArray, cache: [KVCache?]?, tapLayerIds: Set<Int>
+    ) -> (normed: MLXArray, fused: MLXArray) {
+        var hiddenStates = embedTokens(inputs)
+        var cacheArray = cache
+        if cacheArray == nil {
+            cacheArray = Array(repeating: nil as KVCache?, count: layers.count)
+        }
+        let faMask =
+            faIdx.map {
+                createAttentionMask(h: hiddenStates, cache: cacheArray?[$0])
+            } ?? MLXFast.ScaledDotProductAttentionMaskMode.none
+        let ssmMask = ssmIdx.flatMap {
+            createSSMMask(h: hiddenStates, cache: cacheArray?[$0] as? MambaCache)
+        }
+        var captured: [MLXArray] = []
+        for (i, layer) in layers.enumerated() {
+            let mask = layer.isLinear ? ssmMask : nil
+            let attnMask =
+                layer.isLinear
+                ? MLXFast.ScaledDotProductAttentionMaskMode.none : faMask
+            hiddenStates = layer(
+                hiddenStates, attentionMask: attnMask, ssmMask: mask,
+                cache: cacheArray?[i], checkpointAfter: nil)
+            if tapLayerIds.contains(i) {
+                captured.append(hiddenStates)
+            }
+        }
+        let fused: MLXArray
+        if captured.isEmpty {
+            fused = hiddenStates
+        } else if captured.count == 1 {
+            fused = captured[0]
+        } else {
+            fused = concatenated(captured, axis: -1)
+        }
+        return (norm(hiddenStates), fused)
+    }
+}
+
+extension Qwen35TextModel {
+    public var novamlxDFlashEmbedding: Embedding { model.embedTokens }
+
+    public func novamlxDFlashLmHead(_ hidden: MLXArray) -> MLXArray {
+        if let lmHead {
+            return lmHead(hidden)
+        }
+        return model.embedTokens.asLinear(hidden)
+    }
+
+    public func novamlxDFlashVerify(
+        _ tokens: MLXArray, cache: [KVCache]?, tapLayerIds: [Int]
+    ) -> (logits: MLXArray, fused: MLXArray) {
+        let ids = tokens.ndim == 1 ? tokens.reshaped(1, -1) : tokens
+        let optional = cache.map { $0.map { $0 as KVCache? } }
+        let (normed, fused) = model.novamlxDFlashForward(
+            ids, cache: optional, tapLayerIds: Set(tapLayerIds))
+        return (novamlxDFlashLmHead(normed), fused)
+    }
+}
+
+extension Qwen35Model {
+    public var novamlxDFlashEmbedding: Embedding { languageModel.novamlxDFlashEmbedding }
+
+    public func novamlxDFlashLmHead(_ hidden: MLXArray) -> MLXArray {
+        languageModel.novamlxDFlashLmHead(hidden)
+    }
+
+    public func novamlxDFlashVerify(
+        _ tokens: MLXArray, cache: [KVCache]?, tapLayerIds: [Int]
+    ) -> (logits: MLXArray, fused: MLXArray) {
+        languageModel.novamlxDFlashVerify(tokens, cache: cache, tapLayerIds: tapLayerIds)
+    }
+}

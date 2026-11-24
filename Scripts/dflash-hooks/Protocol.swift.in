@@ -1,0 +1,14 @@
+import Foundation
+import MLX
+import MLXNN
+
+// NOVAMLX_DFLASH_HOOK — protocol only. Methods are installed on the models.
+public protocol DFlashTarget: LanguageModel {
+    var dflashEmbedding: Embedding { get }
+    func dflashEmbed(_ tokens: MLXArray) -> MLXArray
+    func dflashLmHead(_ hidden: MLXArray) -> MLXArray
+    func dflashVerify(
+        _ tokens: MLXArray, cache: [KVCache]?, tapLayerIds: [Int]
+    ) -> (logits: MLXArray, fused: MLXArray)
+    func dflashRollback(cache: [KVCache], nRejected: Int, specWidth: Int)
+}

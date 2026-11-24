@@ -5,7 +5,7 @@ import MLXLMCommon
 import MLXNN
 import MLXVLM
 
-/// Calls installed on Qwen3.5 text and VLM backbones by `Scripts/install-dflash-hooks.py`.
+/// Calls installed on Qwen3.5 text and VLM backbones by `Scripts/install-dflash-hooks.swift`.
 /// Upstream mlx-swift-lm has no `DFlashTarget`. The drafter still needs per-layer taps.
 struct DFlashHooks {
     let embedding: Embedding

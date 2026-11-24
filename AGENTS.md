@@ -135,7 +135,7 @@ Distributed inference uses a **coordinator-worker** model over TCP with sharded 
 
 ## Agent-Specific Instructions
 
-- **Never modify** files under `vendors/` directly. Patches to `mlx-swift` go through `Scripts/patch-mlx-complex.py` and `Scripts/patch-fused-sdpa.py`.
+- **Never modify** files under `vendors/` directly. Patches to `mlx-swift` and `mlx-swift-lm` go through the Swift scripts `Scripts/patch-mlx-metal-stream.swift`, `Scripts/install-dflash-hooks.swift` and `Scripts/patch-mlx-profiler-identity.swift`, run from `./build.sh`.
 - **`mlx-swift-lm/`** is a local package dependency (not a submodule or vendored copy) — edit directly if needed, but prefer contributing upstream.
 - **Resource bundles** (`.bundle` dirs) produced by SPM must be copied into `dist/NovaMLX.app/Contents/Resources/` — the `ResourceBundleLocator` searches there at runtime.
 - When adding a new library target, add a corresponding test target and update `Package.swift` with the `StrictConcurrency` swift setting.
