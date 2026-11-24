@@ -107,7 +107,7 @@ PLIST
 sed -i '' "s/VERSION_PLACEHOLDER/$VERSION/g" "$APP_CONTENTS/Info.plist"
 
 echo "→ Signing with entitlements..."
-# DEVELOPER_ID env var, when set (by Scripts/sign_and_notarize.py for release
+# DEVELOPER_ID env var, when set (by Scripts/sign-and-notarize.swift for release
 # builds), triggers a real Developer ID Application signature. Without it we
 # fall back to ad-hoc (--sign -) which is fine for local testing but won't
 # pass Gatekeeper on other machines.

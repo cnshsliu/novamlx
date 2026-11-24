@@ -13,5 +13,5 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# Forward all args to the Python script
-python3 "$SCRIPT_DIR/Scripts/sign_and_notarize.py" "$@"
+# Forward all args to the Swift release script
+swift "$SCRIPT_DIR/Scripts/sign-and-notarize.swift" "$@"
