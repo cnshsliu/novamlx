@@ -6,17 +6,13 @@ import NovaMLXUtils
 
 /// Configuration for the LTX-2.5 talking-head (audio-to-video) pipeline.
 ///
-/// The default engine is the in-process Swift runner (`LTX2A2VRunner`, vendored
-/// xocialize/ltx-2-mlx-swift — pure Swift on the same MLX Metal core). The
-/// external Python CLI (`ltx-2-mlx` in a uv venv) remains available as a
-/// fallback via `engine: "python"` / `NOVA_TALKINGHEAD_ENGINE=python` until
-/// the M3 parity gates fully close.
+/// Runs in process on the Swift runner (`LTX2A2VRunner`, vendored
+/// xocialize/ltx-2-mlx-swift on the same MLX Metal core). There is no
+/// external process.
 ///
 /// Resolution order: built-in defaults → `~/.nova/talking_head.json` →
 /// `NOVA_TALKINGHEAD_*` environment variables → per-request API parameters.
 public struct TalkingHeadConfig: Codable, Sendable {
-    /// Absolute path to the `ltx-2-mlx` executable inside its uv venv.
-    public var cliPath: String
     /// Absolute path to the LTX-2.5 pack directory (safetensors + configs).
     public var modelDir: String
     /// Prompt used when the request does not carry one.
@@ -28,14 +24,13 @@ public struct TalkingHeadConfig: Codable, Sendable {
     /// clip at 257 frames (~10.7 s at 24 fps); longer audio is sliced, generated
     /// per segment, and concatenated.
     public var maxSegmentSeconds: Double
-    /// Hard wall-time cap for one CLI invocation, in seconds.
+    /// Hard wall-time cap for one generation, in seconds.
     public var processTimeoutSeconds: Double
-    /// True to use `a2v --distilled` (fast, experimental). False uses the full
-    /// `a2v` pipeline (CFG, ~5x slower) — requires the dev transformer weights.
+    /// True for the distilled a2v schedule (fast). False uses the full
+    /// pipeline (CFG, ~5x slower) and needs the dev transformer weights.
     public var distilled: Bool
 
     public init(
-        cliPath: String = TalkingHeadConfig.defaultCLIPath,
         modelDir: String = TalkingHeadConfig.defaultModelDir,
         defaultPrompt: String = "A person talks calmly to the camera in a studio portrait, natural small head movements, clear lip movements",
         defaultWidth: Int = 576,
@@ -45,7 +40,6 @@ public struct TalkingHeadConfig: Codable, Sendable {
         processTimeoutSeconds: Double = 3600,
         distilled: Bool = true
     ) {
-        self.cliPath = cliPath
         self.modelDir = modelDir
         self.defaultPrompt = defaultPrompt
         self.defaultWidth = defaultWidth
@@ -56,7 +50,6 @@ public struct TalkingHeadConfig: Codable, Sendable {
         self.distilled = distilled
     }
 
-    public static let defaultCLIPath = NSString(string: "~/agent-tools/ltx-a2v/ltx-2-mlx/.venv/bin/ltx-2-mlx").expandingTildeInPath
     public static let defaultModelDir = "/Volumes/WD/nova-models/ltx-2.5-q8"
 
     /// Partial JSON (e.g. a hand-edited talking_head.json with two keys)
@@ -64,7 +57,6 @@ public struct TalkingHeadConfig: Codable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = TalkingHeadConfig()
-        cliPath = try c.decodeIfPresent(String.self, forKey: .cliPath) ?? d.cliPath
         modelDir = try c.decodeIfPresent(String.self, forKey: .modelDir) ?? d.modelDir
         defaultPrompt = try c.decodeIfPresent(String.self, forKey: .defaultPrompt) ?? d.defaultPrompt
         defaultWidth = try c.decodeIfPresent(Int.self, forKey: .defaultWidth) ?? d.defaultWidth
@@ -76,7 +68,7 @@ public struct TalkingHeadConfig: Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case cliPath, modelDir, defaultPrompt, defaultWidth, defaultHeight
+        case modelDir, defaultPrompt, defaultWidth, defaultHeight
         case defaultFrameRate, maxSegmentSeconds, processTimeoutSeconds, distilled
     }
 
@@ -93,22 +85,13 @@ public struct TalkingHeadConfig: Codable, Sendable {
 
         // Environment overrides — handy for tests and multi-instance setups.
         let env = ProcessInfo.processInfo.environment
-        if let v = env["NOVA_TALKINGHEAD_CLI"] { cfg.cliPath = v }
         if let v = env["NOVA_TALKINGHEAD_MODEL_DIR"] { cfg.modelDir = v }
         if let v = env["NOVA_TALKINGHEAD_TIMEOUT"].flatMap(Double.init) { cfg.processTimeoutSeconds = v }
         return cfg
     }
 
-    /// True when the configured CLI and model pack both exist on disk
-    /// (Python-engine readiness).
+    /// True when the model pack exists, which is all the runner needs.
     public var isReady: Bool {
-        FileManager.default.isExecutableFile(atPath: cliPath)
-            && FileManager.default.fileExists(atPath: modelDir.appending("/embedded_config.json"))
-    }
-
-    /// True when the model pack alone exists — all the Swift engine needs
-    /// (in-process runner; no external CLI).
-    public var isSwiftReady: Bool {
         FileManager.default.fileExists(atPath: modelDir.appending("/embedded_config.json"))
     }
 }
@@ -134,7 +117,7 @@ public struct TalkingHeadResult: Sendable {
     public let elapsed: Double
 }
 
-/// Audio-to-video talking-head generation (in-process Swift; Python CLI fallback).
+/// Audio-to-video talking-head generation, in process.
 ///
 /// Single-flight like `ImageGenerationService`: one GPU job at a time; a second
 /// concurrent request fails fast with the active model name instead of queueing
@@ -156,31 +139,17 @@ public final class TalkingHeadService: @unchecked Sendable {
         public let startedAt: Date
     }
 
-    /// Which a2v engine serves requests. The Swift in-process runner is the
-    /// default (pure-Swift mandate); "python" keeps the external ltx-2-mlx CLI
-    /// as an escape hatch (config or env) until M3 parity gates fully close.
-    public enum Engine: String, Codable, Sendable {
-        case swift
-        case python
-    }
-
     public init(config: TalkingHeadConfig = TalkingHeadConfig.load()) {
         self.config = config
-        if let e = ProcessInfo.processInfo.environment["NOVA_TALKINGHEAD_ENGINE"],
-           let parsed = Engine(rawValue: e.lowercased()) {
-            engine = parsed
-        }
     }
-
-    public private(set) var engine: Engine = .swift
 
     public func inFlight() -> JobProgress? {
         lock.withLock { isGenerating ? progress : nil }
     }
 
-    /// Engine-aware readiness: the Swift runner needs only the pack.
+    /// The Swift runner needs only the model pack.
     public var isReady: Bool {
-        engine == .swift ? config.isSwiftReady : config.isReady
+        config.isReady
     }
 
     /// Generate a lip-synced video from a portrait image + narration audio.
@@ -200,7 +169,7 @@ public final class TalkingHeadService: @unchecked Sendable {
     ) async throws -> TalkingHeadResult {
         guard isReady else {
             throw NovaMLXError.configurationError(
-                "Talking-head pipeline is not configured: \(engine == .swift ? "need model pack at \'\(config.modelDir)\'" : "need executable at \'\(config.cliPath)\' and model pack at \'\(config.modelDir)\'")"
+                "Talking-head pipeline is not configured: need model pack at '\(config.modelDir)'"
             )
         }
         guard FileManager.default.fileExists(atPath: image.path) else {
@@ -228,7 +197,6 @@ public final class TalkingHeadService: @unchecked Sendable {
         }
 
         let modelId = "ltx-2.5-a2v"
-        let useDistilled = distilled ?? config.distilled
         let w = Self.roundTo64(width ?? config.defaultWidth)
         let h = Self.roundTo64(height ?? config.defaultHeight)
         let fps = max(1, frameRate ?? config.defaultFrameRate)
@@ -312,35 +280,18 @@ public final class TalkingHeadService: @unchecked Sendable {
             // face / hair / lighting stay consistent across the slices of one
             // episode (fixed-seed strategy requested by the video pipeline).
             let segStart2 = Date()
-            switch engine {
-            case .swift:
-                let cgImage = try Self.loadCGImage(image)
-                _ = try await LTX2A2VRunner.shared.generate(
-                    image: cgImage,
-                    wavURL: segAudio,
-                    prompt: resolvedPrompt,
-                    width: w,
-                    height: h,
-                    frames: frames,
-                    fps: fps,
-                    seed: resolvedSeed,
-                    packDir: URL(fileURLWithPath: config.modelDir),
-                    outputURL: segOut)
-            case .python:
-                _ = try await Self.runCLI(
-                    config: config,
-                    distilled: useDistilled,
-                    prompt: resolvedPrompt,
-                    image: image,
-                    audio: segAudio,
-                    width: w,
-                    height: h,
-                    frames: frames,
-                    frameRate: fps,
-                    seed: resolvedSeed,
-                    output: segOut
-                )
-            }
+            let cgImage = try Self.loadCGImage(image)
+            _ = try await LTX2A2VRunner.shared.generate(
+                image: cgImage,
+                wavURL: segAudio,
+                prompt: resolvedPrompt,
+                width: w,
+                height: h,
+                frames: frames,
+                fps: fps,
+                seed: resolvedSeed,
+                packDir: URL(fileURLWithPath: config.modelDir),
+                outputURL: segOut)
             segmentFiles.append(segOut)
             segmentInfos.append(TalkingHeadSegmentResult(
                 index: i,
@@ -400,62 +351,6 @@ public final class TalkingHeadService: @unchecked Sendable {
         let exact = Int((seconds * Double(fps)).rounded())
         let k = max(1, Int(ceil(Double(max(0, exact - 1)) / 8.0)))
         return min(257, 8 * k + 1)
-    }
-
-    /// Run one `ltx-2-mlx a2v` invocation on a background thread.
-    private static func runCLI(
-        config: TalkingHeadConfig,
-        distilled: Bool,
-        prompt: String,
-        image: URL,
-        audio: URL,
-        width: Int,
-        height: Int,
-        frames: Int,
-        frameRate: Int,
-        seed: UInt64,
-        output: URL
-    ) async throws -> SafeProcess.Result {
-        var args = [
-            "a2v",
-            "--model", config.modelDir,
-            "--prompt", prompt,
-            "--audio", audio.path,
-            "--image", image.path,
-            "--height", String(height),
-            "--width", String(width),
-            "--frames", String(frames),
-            "--frame-rate", String(frameRate),
-            "--seed", String(seed),
-            "--output", output.path,
-        ]
-        if distilled { args.append("--distilled") }
-        let finalArgs = args
-
-        NovaMLXLog.info("TalkingHead: \(config.cliPath) \(finalArgs.joined(separator: " "))")
-
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let result = try SafeProcess.run(
-                        config.cliPath,
-                        arguments: finalArgs,
-                        deadline: config.processTimeoutSeconds,
-                        allowTimeout: false
-                    )
-                    if result.succeeded {
-                        continuation.resume(returning: result)
-                    } else {
-                        let tail = result.stderrText.split(separator: "\n").suffix(5).joined(separator: " | ")
-                        continuation.resume(throwing: NovaMLXError.inferenceFailed(
-                            "ltx-2-mlx a2v failed (\(result.status)): \(tail)"
-                        ))
-                    }
-                } catch {
-                    continuation.resume(throwing: NovaMLXError.inferenceFailed("ltx-2-mlx a2v failed: \(error.localizedDescription)"))
-                }
-            }
-        }
     }
 
     /// Concatenate same-codec mp4 clips with the concat demuxer (stream copy).

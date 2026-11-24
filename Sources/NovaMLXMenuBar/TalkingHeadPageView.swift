@@ -88,7 +88,7 @@ struct TalkingHeadPageView: View {
             if service.isReady {
                 Text(l10n.tr("talkingHead.statusReady")).font(.system(size: 12))
             } else {
-                Text(String(format: l10n.tr("talkingHead.statusMissing"), service.config.cliPath, service.config.modelDir))
+                Text(String(format: l10n.tr("talkingHead.statusMissing"), service.config.modelDir))
                     .font(.system(size: 12))
                     .foregroundColor(NovaTheme.Colors.statusWarn)
             }

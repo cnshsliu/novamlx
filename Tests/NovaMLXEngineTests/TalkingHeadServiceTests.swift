@@ -45,7 +45,6 @@ struct TalkingHeadServiceTests {
 
     @Test func defaultsPointAtStandardInstall() {
         let cfg = TalkingHeadConfig()
-        #expect(cfg.cliPath.hasSuffix(".venv/bin/ltx-2-mlx"))
         #expect(cfg.defaultWidth % 64 == 0)
         #expect(cfg.defaultHeight % 64 == 0)
         #expect(cfg.defaultFrameRate == 24)
@@ -58,7 +57,7 @@ struct TalkingHeadServiceTests {
         {"cliPath": "/opt/ltx/bin/ltx-2-mlx", "modelDir": "/models/ltx", "defaultWidth": 640}
         """
         let cfg = try JSONDecoder().decode(TalkingHeadConfig.self, from: Data(json.utf8))
-        #expect(cfg.cliPath == "/opt/ltx/bin/ltx-2-mlx")
+        // A legacy cliPath key from older configs is ignored.
         #expect(cfg.modelDir == "/models/ltx")
         #expect(cfg.defaultWidth == 640)
         // Untouched fields fall back to defaults, not zeros.
