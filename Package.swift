@@ -109,7 +109,6 @@ let package = Package(
                 .product(name: "MLXBiRefNet", package: "MLXBiRefNet"),
                 .product(name: "Tokenizers", package: "swift-transformers"),
             ],
-            resources: [.copy("Resources")],
             swiftSettings: concurrencySettings
         ),
         .target(
