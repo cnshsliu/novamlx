@@ -58,17 +58,11 @@ print_curl_cmd() {
 print_header "PRE-FLIGHT: Check loaded models"
 models=$(curl -sf "$BASE_URL/v1/models" -H "$AUTH" 2>/dev/null || echo '{"data":[]}')
 
-model1_loaded=$(echo "$models" | python3 -c "
-import sys,json
-ids=[m['id'] for m in json.load(sys.stdin).get('data',[])]
-print('yes' if '$MODEL1' in ids else 'no')
-" 2>/dev/null || echo "no")
-
-model2_loaded=$(echo "$models" | python3 -c "
-import sys,json
-ids=[m['id'] for m in json.load(sys.stdin).get('data',[])]
-print('yes' if '$MODEL2' in ids else 'no')
-" 2>/dev/null || echo "no")
+model_loaded() {
+    echo "$models" | jq -r --arg m "$1" 'if any(.data[]?; .id == $m) then "yes" else "no" end' 2>/dev/null || echo "no"
+}
+model1_loaded=$(model_loaded "$MODEL1")
+model2_loaded=$(model_loaded "$MODEL2")
 
 echo -e "  $MODEL1: $([ "$model1_loaded" = "yes" ] && echo -e "${GREEN}loaded${NC}" || echo -e "${RED}NOT loaded${NC}")"
 echo -e "  $MODEL2: $([ "$model2_loaded" = "yes" ] && echo -e "${GREEN}loaded${NC}" || echo -e "${RED}NOT loaded${NC}")"
@@ -110,37 +104,17 @@ test_non_stream() {
         return
     fi
 
-    # Parse with python — write result to temp file to handle multiline content safely
-    local tmpfile
-    tmpfile=$(mktemp)
-    echo "$result" | python3 -c "
-import sys, json
-try:
-    r = json.load(sys.stdin)
-    content = r['choices'][0]['message']['content']
-    finish = r['choices'][0]['finish_reason']
-    tokens = r['usage']['completion_tokens']
-    with open('$tmpfile', 'w') as f:
-        f.write(f'CONTENT:{content}\n')
-        f.write(f'FINISH:{finish}\n')
-        f.write(f'TOKENS:{tokens}\n')
-except Exception as e:
-    with open('$tmpfile', 'w') as f:
-        f.write(f'ERROR:{e}\n')
-" 2>/dev/null
-
-    if [ ! -s "$tmpfile" ]; then
+    # Parse with jq (multiline content is kept intact)
+    if ! echo "$result" | jq -e '.choices[0].message' >/dev/null 2>&1; then
         echo -e "  ${RED}FAIL${NC} | failed to parse response"
         ((fail++))
-        rm -f "$tmpfile"
         return
     fi
 
     local content finish tokens
-    content=$(grep '^CONTENT:' "$tmpfile" | sed 's/^CONTENT://')
-    finish=$(grep '^FINISH:' "$tmpfile" | tail -1 | sed 's/^FINISH://')
-    tokens=$(grep '^TOKENS:' "$tmpfile" | tail -1 | sed 's/^TOKENS://')
-    rm -f "$tmpfile"
+    content=$(echo "$result" | jq -r '.choices[0].message.content // ""')
+    finish=$(echo "$result" | jq -r '.choices[0].finish_reason // ""')
+    tokens=$(echo "$result" | jq -r '.usage.completion_tokens // ""')
 
     if [ -z "$finish" ]; then
         echo -e "  ${RED}FAIL${NC} | no finish_reason in response"
@@ -188,28 +162,10 @@ test_stream() {
         return
     fi
 
-    # Extract content from SSE chunks using temp file for multiline safety
-    local tmpfile
-    tmpfile=$(mktemp)
-    echo "$output" | sed 's/^data: //' | grep -v '^\[DONE\]' | grep -v '^$' | grep -v '^:' | \
-        python3 -c "
-import sys, json
-parts = []
-for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    try:
-        d = json.loads(line)
-        c = d.get('choices', [{}])[0].get('delta', {}).get('content', '')
-        if c: parts.append(c)
-    except: pass
-with open('$tmpfile', 'w') as f:
-    f.write(''.join(parts))
-" 2>/dev/null
-
+    # Extract content from SSE chunks with jq (bad lines are skipped)
     local content
-    content=$(cat "$tmpfile" 2>/dev/null || echo "ERROR: stream parse failed")
-    rm -f "$tmpfile"
+    content=$(echo "$output" | sed 's/^data: //' | grep -v '^\[DONE\]' | grep -v '^$' | grep -v '^:' | \
+        jq -Rj 'fromjson? | .choices[0].delta.content // empty' 2>/dev/null) || content="ERROR: stream parse failed"
 
     local done_found
     done_found=$(echo "$output" | grep -c '\[DONE\]' 2>/dev/null || echo "0")
