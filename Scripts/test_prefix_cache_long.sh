@@ -7,11 +7,9 @@ API="http://127.0.0.1:6590/v1/chat/completions"
 KEY="abcd1234"
 MODEL="mlx-community/Qwen3.5-27B-Claude-4.6-Opus-Distilled-MLX-4bit"
 
-# Generate JSON payloads with a ~350 token system prompt using python3
-python3 << 'PYEOF'
-import json, os
-
-SYSTEM = """You are an expert technical advisor for a software company called TechCorp. You must follow these rules strictly:
+# Generate JSON payloads with a ~350 token system prompt (jq builds the JSON).
+SYSTEM=$(cat <<'SYSEOF'
+You are an expert technical advisor for a software company called TechCorp. You must follow these rules strictly:
 
 1. Company Overview: TechCorp was founded in 2018 and specializes in cloud-native infrastructure solutions. Our main products are: CloudVault (enterprise storage), StreamFlow (real-time data pipeline), NetGuard (cybersecurity platform), and DevPilot (AI-powered developer tools).
 
@@ -25,31 +23,22 @@ SYSTEM = """You are an expert technical advisor for a software company called Te
 
 6. Pricing Tiers: Starter plan is $49/month for 5 users, 100GB storage. Professional plan is $199/month for 25 users, 1TB storage, priority support. Enterprise plan is custom pricing with unlimited users, storage, dedicated support, and SLA guarantees.
 
-When answering questions, reference the specific policy, product, or tier that applies. Be precise and cite the relevant section number."""
+When answering questions, reference the specific policy, product, or tier that applies. Be precise and cite the relevant section number.
+SYSEOF
+)
 
-questions = [
-    "What is the SLA response time for Level 3 critical incidents, and what security encryption standard do we require for PII data?",
-    "What are the four main products of TechCorp and what is the deployment rollback requirement?",
+questions=(
+    "What is the SLA response time for Level 3 critical incidents, and what security encryption standard do we require for PII data?"
+    "What are the four main products of TechCorp and what is the deployment rollback requirement?"
     "Compare the Starter and Professional pricing tiers. What storage and user limits does each have?"
-]
+)
+labels=(cold warm warm2)
 
-labels = ["cold", "warm", "warm2"]
-
-for i, (label, question) in enumerate(zip(labels, questions)):
-    payload = {
-        "model": "mlx-community/Qwen3.5-27B-Claude-4.6-Opus-Distilled-MLX-4bit",
-        "messages": [
-            {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": question}
-        ],
-        "stream": False,
-        "max_tokens": 128,
-        "temperature": 0.7
-    }
-    with open(f"/tmp/prefix_test_{label}.json", "w") as f:
-        json.dump(payload, f)
-
-PYEOF
+for i in 0 1 2; do
+    jq -n --arg model "$MODEL" --arg sys "$SYSTEM" --arg q "${questions[$i]}" \
+        '{model: $model, messages: [{role: "system", content: $sys}, {role: "user", content: $q}],
+          stream: false, max_tokens: 128, temperature: 0.7}' > "/tmp/prefix_test_${labels[$i]}.json"
+done
 
 echo "============================================"
 echo "  Prefix Cache Long Prompt Benchmark"
@@ -61,7 +50,7 @@ curl -s -X POST "http://127.0.0.1:6591/admin/prefix-cache/clear?model=$MODEL" \
   -H "Authorization: Bearer $KEY" > /dev/null 2>&1
 sleep 1
 
-now_ms() { python3 -c "import time; print(int(time.time()*1000))"; }
+now_ms() { zsh -c 'zmodload zsh/datetime; printf "%d\n" $(( EPOCHREALTIME * 1000 ))'; }
 
 run_test() {
     local label="$1"
@@ -76,9 +65,9 @@ run_test() {
     local end=$(now_ms)
 
     local ms=$((end - start))
-    local pt=$(echo "$result" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('usage',{}).get('prompt_tokens',0))" 2>/dev/null)
-    local ct=$(echo "$result" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('usage',{}).get('completion_tokens',0))" 2>/dev/null)
-    local tps=$(python3 -c "print(f'{$ct/($ms/1000):.1f}' if $ms>0 else '0.0')" 2>/dev/null)
+    local pt=$(echo "$result" | jq -r '.usage.prompt_tokens // 0' 2>/dev/null)
+    local ct=$(echo "$result" | jq -r '.usage.completion_tokens // 0' 2>/dev/null)
+    local tps=$(awk -v c="$ct" -v m="$ms" 'BEGIN { if (m > 0) printf "%.1f", c / (m / 1000); else print "0.0" }')
 
     printf "  %-6s: %5dms | prompt=%4s tok | output=%3s tok | %s tok/s\n" "$label" "$ms" "$pt" "$ct" "$tps"
 
@@ -120,7 +109,7 @@ if [ "$cold_ms" -gt 0 ]; then
     echo "  WARM  vs COLD: ${saved1}ms (${pct1}%)"
     echo "  WARM2 vs COLD: ${saved2}ms (${pct2}%)"
 
-    cached_blocks=$(python3 -c "print(int(int('${warm_pt:-0}') / 64))")
+    cached_blocks=$(( ${warm_pt:-0} / 64 ))
     cached_tokens=$((cached_blocks * 64))
     echo "  Cached blocks: ~${cached_blocks} (${cached_tokens} tokens)"
 fi

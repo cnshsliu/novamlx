@@ -18,7 +18,7 @@ curl -s -X POST "http://127.0.0.1:6591/admin/prefix-cache/clear?model=$MODEL" \
   -H "Authorization: Bearer $KEY" > /dev/null 2>&1
 sleep 1
 
-now_ms() { python3 -c "import time; print(int(time.time()*1000))"; }
+now_ms() { zsh -c 'zmodload zsh/datetime; printf "%d\n" $(( EPOCHREALTIME * 1000 ))'; }
 
 echo ""
 echo "=== Run 1: COLD (no cache) ==="
@@ -39,9 +39,9 @@ r1=$(curl -s --max-time 120 "$API" \
 t1_end=$(now_ms)
 
 t1_ms=$((t1_end - t1_start))
-t1_pt=$(echo "$r1" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('usage',{}).get('prompt_tokens',0))" 2>/dev/null)
-t1_ct=$(echo "$r1" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('usage',{}).get('completion_tokens',0))" 2>/dev/null)
-t1_tps=$(python3 -c "print(f'{$t1_ct/($t1_ms/1000):.1f}' if $t1_ms>0 else '0.0')" 2>/dev/null)
+t1_pt=$(echo "$r1" | jq -r '.usage.prompt_tokens // 0' 2>/dev/null)
+t1_ct=$(echo "$r1" | jq -r '.usage.completion_tokens // 0' 2>/dev/null)
+t1_tps=$(awk -v c="$t1_ct" -v m="$t1_ms" 'BEGIN { if (m > 0) printf "%.1f", c / (m / 1000); else print "0.0" }')
 
 echo "  Wall time:  ${t1_ms}ms"
 echo "  Tokens/s:   ${t1_tps}"
@@ -69,9 +69,9 @@ r2=$(curl -s --max-time 120 "$API" \
 t2_end=$(now_ms)
 
 t2_ms=$((t2_end - t2_start))
-t2_pt=$(echo "$r2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('usage',{}).get('prompt_tokens',0))" 2>/dev/null)
-t2_ct=$(echo "$r2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('usage',{}).get('completion_tokens',0))" 2>/dev/null)
-t2_tps=$(python3 -c "print(f'{$t2_ct/($t2_ms/1000):.1f}' if $t2_ms>0 else '0.0')" 2>/dev/null)
+t2_pt=$(echo "$r2" | jq -r '.usage.prompt_tokens // 0' 2>/dev/null)
+t2_ct=$(echo "$r2" | jq -r '.usage.completion_tokens // 0' 2>/dev/null)
+t2_tps=$(awk -v c="$t2_ct" -v m="$t2_ms" 'BEGIN { if (m > 0) printf "%.1f", c / (m / 1000); else print "0.0" }')
 
 echo "  Wall time:  ${t2_ms}ms"
 echo "  Tokens/s:   ${t2_tps}"
