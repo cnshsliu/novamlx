@@ -20,7 +20,18 @@ enum CustomModelRegistration {
         registered = true
         await LLMTypeRegistry.shared.registerModelType(
             "bailing_hybrid",
-            creator: createCustom(BailingHybridConfiguration.self, BailingHybridModel.init))
+            creator: { data in
+                // Ling 3.x reuses model_type bailing_hybrid with a KDA + gated-MLA layout.
+                if BailingMoeV3Configuration.isV3Config(data) {
+                    return BailingMoeV3Model(
+                        try JSONDecoder.json5().decode(BailingMoeV3Configuration.self, from: data))
+                }
+                return BailingHybridModel(
+                    try JSONDecoder.json5().decode(BailingHybridConfiguration.self, from: data))
+            })
+        await LLMTypeRegistry.shared.registerModelType(
+            "bailing_moe_v3",
+            creator: createCustom(BailingMoeV3Configuration.self, BailingMoeV3Model.init))
         await LLMTypeRegistry.shared.registerModelType(
             "deepseek_v4",
             creator: createCustom(DeepseekV4Configuration.self, DeepseekV4Model.init))
