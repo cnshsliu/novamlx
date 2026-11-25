@@ -28,18 +28,18 @@ log_pass() { ((PASS++)); results+=("PASS  $1"); printf "\e[32m  ✓ %s\e[0m\n" "
 log_fail() { ((FAIL++)); results+=("FAIL  $1"); printf "\e[31m  ✗ %s: %s\e[0m\n" "$1" "${2:-}"; }
 log_skip() { ((SKIP++)); results+=("SKIP  $1"); printf "\e[33m  − %s\e[0m\n" "$1"; }
 
-# Generate base64 test audio (1s 16kHz mono WAV square wave)
-AUDIO_B64=$(python3 -c "
-import struct, wave, base64, io
-sr, dur, freq = 16000, 1.0, 440
-n = int(sr * dur)
-buf = io.BytesIO()
-with wave.open(buf, 'w') as w:
-    w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
-    frames = b''.join(struct.pack('<h', int(32767*0.5*((i%(sr//freq))<(sr//freq//2)))) for i in range(n))
-    w.writeframes(frames)
-print(base64.b64encode(buf.getvalue()).decode())
-")
+# Generate base64 test audio (1s 16kHz mono 16-bit WAV, 440 Hz square wave:
+# 18 samples at 16383 then 18 samples of silence, repeated).
+make_test_wav_b64() {
+    local period="" i
+    for i in $(seq 18); do period+='\377\077'; done
+    for i in $(seq 18); do period+='\000\000'; done
+    {
+        printf 'RIFF\044\175\000\000WAVEfmt \020\000\000\000\001\000\001\000\200\076\000\000\000\175\000\000\002\000\020\000data\000\175\000\000'
+        for i in $(seq 445); do printf "$period"; done | head -c 32000
+    } | base64
+}
+AUDIO_B64=$(make_test_wav_b64)
 
 REGISTRY_DB="${REGISTRY_DB:-$HOME/.nova/nova_data.db}"
 
@@ -47,8 +47,7 @@ wait_for_model() {
     local model="$1" timeout="${2:-180}"
     for i in $(seq 1 $((timeout/2))); do
         local models=$(curl -sf "$BASE/v1/models" -H "Authorization: Bearer $AUTH" 2>/dev/null || echo '{"data":[]}')
-        local has=$(echo "$models" | python3 -c "import json,sys; d=json.load(sys.stdin); print('$model' in [m['id'] for m in d.get('data',[])])" 2>/dev/null || echo False)
-        if [ "$has" = "True" ]; then return 0; fi
+        if echo "$models" | jq -e --arg m "$model" 'any(.data[]?; .id == $m)' >/dev/null 2>&1; then return 0; fi
         sleep 2
     done
     return 1
@@ -57,7 +56,7 @@ wait_for_model() {
 unload_all_loaded() {
     local loaded
     loaded=$(curl -sf "$BASE/v1/models" -H "Authorization: Bearer $AUTH" 2>/dev/null | \
-        python3 -c "import json,sys; d=json.load(sys.stdin); print(' '.join(m['id'] for m in d.get('data',[])))" 2>/dev/null || true)
+        jq -r '[.data[]?.id] | join(" ")' 2>/dev/null || true)
     if [ -z "$loaded" ]; then return 0; fi
     for m in $loaded; do
         curl -sf -X POST "$ADMIN_BASE/admin/models/unload" \
@@ -72,9 +71,9 @@ load_timeout_for_model() {
     local model="$1"
     local size_gb
     size_gb=$(sqlite3 "$REGISTRY_DB" "SELECT round(size_bytes/1e9,1) FROM model_registry WHERE model_id='$model' LIMIT 1;" 2>/dev/null || echo "0")
-    if python3 -c "import sys; sys.exit(0 if float('${size_gb:-0}') >= 20 else 1)" 2>/dev/null; then
+    if awk -v s="${size_gb:-0}" 'BEGIN { exit !(s + 0 >= 20) }'; then
         echo 900
-    elif python3 -c "import sys; sys.exit(0 if float('${size_gb:-0}') >= 10 else 1)" 2>/dev/null; then
+    elif awk -v s="${size_gb:-0}" 'BEGIN { exit !(s + 0 >= 10) }'; then
         echo 600
     else
         echo 300
@@ -93,47 +92,30 @@ fi
 log_pass "Server health check"
 
 # Get list of all downloaded models with type classification (registry DB + family)
+# Get list of all downloaded models with type classification (registry DB + family)
+REGISTRY_JSON='[]'
+if [ -f "$REGISTRY_DB" ]; then
+    REGISTRY_JSON=$(sqlite3 -json "$REGISTRY_DB" "SELECT model_id, model_type, family FROM model_registry" 2>/dev/null)
+    [ -n "$REGISTRY_JSON" ] || REGISTRY_JSON='[]'
+fi
 DOWNLOADED=$(curl -sf "$ADMIN_BASE/admin/models" -H "Authorization: Bearer $AUTH" 2>/dev/null | \
-    REGISTRY_DB="$REGISTRY_DB" python3 -c "
-import json, os, sqlite3, sys
-
-registry = {}
-db = os.environ.get('REGISTRY_DB', '')
-if db and os.path.exists(db):
-    conn = sqlite3.connect(db)
-    for mid, mtype, family in conn.execute('SELECT model_id, model_type, family FROM model_registry'):
-        registry[mid] = (mtype or '', family or '')
-
-def classify(mid, family):
-    mtype, fam = registry.get(mid, ('', family or ''))
-    fam = fam or family or ''
-    if mtype == 'image' or fam in ('flux', 'stableDiffusion'):
-        return 'image'
-    if mtype == 'embedding':
-        return 'embedding'
-    if mtype == 'audio' or fam in ('whisper', 'qwen3Asr', 'dotsTts', 'qwen3Tts'):
-        if fam in ('dotsTts', 'qwen3Tts'):
-            return 'tts'
-        return 'asr'
-    if mtype == 'vlm':
-        return 'vlm'
-    low = mid.lower()
-    if 'tts' in low or 'dots.tts' in low:
-        return 'tts'
-    if any(k in low for k in ('asr', 'whisper')):
-        return 'asr'
-    if any(k in low for k in ('sdxl', 'stable-diffusion', 'flux')):
-        return 'image'
-    if any(k in low for k in ('embedding', 'embed', 'bge-', 'e5-')):
-        return 'embedding'
-    return 'llm'
-
-for m in json.load(sys.stdin):
-    if not m.get('downloaded'):
-        continue
-    mid = m['id']
-    print(f\"{mid}|{classify(mid, m.get('family'))}\")
-" 2>/dev/null)
+    jq -r --argjson reg "$REGISTRY_JSON" '
+    ($reg | map({key: .model_id, value: {t: (.model_type // ""), f: (.family // "")}}) | from_entries) as $r
+    | def classify($mid; $family):
+        ($r[$mid] // {t: "", f: ($family // "")}) as $e
+        | ($e.f | if . == "" then ($family // "") else . end) as $fam
+        | ($mid | ascii_downcase) as $low
+        | if $e.t == "image" or ($fam | IN("flux", "stableDiffusion")) then "image"
+          elif $e.t == "embedding" then "embedding"
+          elif $e.t == "audio" or ($fam | IN("whisper", "qwen3Asr", "dotsTts", "qwen3Tts")) then
+            (if $fam | IN("dotsTts", "qwen3Tts") then "tts" else "asr" end)
+          elif $e.t == "vlm" then "vlm"
+          elif ($low | contains("tts")) then "tts"
+          elif any("asr", "whisper"; . as $k | $low | contains($k)) then "asr"
+          elif any("sdxl", "stable-diffusion", "flux"; . as $k | $low | contains($k)) then "image"
+          elif any("embedding", "embed", "bge-", "e5-"; . as $k | $low | contains($k)) then "embedding"
+          else "llm" end;
+    .[] | select(.downloaded) | "\(.id)|\(classify(.id; .family))"' 2>/dev/null)
 
 if [ -z "$DOWNLOADED" ]; then
     log_fail "No downloaded models found"
@@ -187,61 +169,40 @@ for ENTRY in $DOWNLOADED; do
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $AUTH" \
             -d "{\"model\":\"$MODEL\",\"file\":\"$AUDIO_B64\",\"response_format\":\"json\"}" 2>/dev/null | \
-            python3 -c "
-import json,sys; r=json.load(sys.stdin)
-assert 'text' in r, f'no text field: {list(r.keys())}'
-" 2>&1)
-        if [ $? -eq 0 ]; then log_pass "Audio transcription"; ((local_pass++)); else log_fail "Audio transcription" "$result"; ((local_fail++)); fi
+            jq -e 'has("text")' 2>&1)
+        if [ $? -eq 0 ]; then log_pass "Audio transcription"; ((local_pass++)); else log_fail "Audio transcription" "no text field: $result"; ((local_fail++)); fi
 
         # T2: Audio Transcription Streaming
-        result=$(curl -sf "$BASE/v1/audio/transcriptions" \
+        raw=$(curl -sf "$BASE/v1/audio/transcriptions" \
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $AUTH" \
-            -d "{\"model\":\"$MODEL\",\"file\":\"$AUDIO_B64\",\"stream\":true}" 2>/dev/null | \
-            python3 -c "
-import sys
-raw = sys.stdin.read()
-has_data = 'data:' in raw
-has_done = '[DONE]' in raw
-assert has_data and has_done, f'data={has_data} done={has_done}'
-" 2>&1)
-        if [ $? -eq 0 ]; then log_pass "Audio transcription stream"; ((local_pass++)); else log_fail "Audio transcription stream" "$result"; ((local_fail++)); fi
+            -d "{\"model\":\"$MODEL\",\"file\":\"$AUDIO_B64\",\"stream\":true}" 2>/dev/null)
+        if [[ "$raw" == *data:* && "$raw" == *"[DONE]"* ]]; then log_pass "Audio transcription stream"; ((local_pass++)); else log_fail "Audio transcription stream" "missing data: or [DONE]"; ((local_fail++)); fi
 
     elif [ "$MTYPE" = "image" ]; then
         # ── Image Generation Tests ──
         local_total=1
 
-        # T1: Image Generation
-        result=$(curl -sf "$BASE/v1/images/generations" \
+        # T1: Image Generation (b64_json must decode to a PNG)
+        b64=$(curl -sf "$BASE/v1/images/generations" \
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $AUTH" \
             -d "{\"model\":\"$MODEL\",\"prompt\":\"a red circle on white background\",\"n\":1,\"size\":\"256x256\",\"response_format\":\"b64_json\"}" 2>/dev/null | \
-            python3 -c "
-import json,sys,base64; r=json.load(sys.stdin)
-assert 'data' in r and len(r['data']) > 0, f'no data: {list(r.keys())}'
-img = r['data'][0]
-assert img.get('b64_json'), f'no b64_json in response'
-# Verify it's valid base64 that decodes to a PNG
-decoded = base64.b64decode(img['b64_json'])
-assert decoded[:4] == b'\\x89PNG', f'not a valid PNG ({len(decoded)} bytes)'
-" 2>&1)
-        if [ $? -eq 0 ]; then log_pass "Image generation"; ((local_pass++)); else log_fail "Image generation" "$result"; ((local_fail++)); fi
+            jq -r '.data[0].b64_json // empty' 2>/dev/null)
+        magic=$(printf '%s' "$b64" | base64 -d 2>/dev/null | head -c 4 | xxd -p)
+        if [ "$magic" = "89504e47" ]; then log_pass "Image generation"; ((local_pass++)); else log_fail "Image generation" "no valid PNG in b64_json"; ((local_fail++)); fi
 
     elif [ "$MTYPE" = "tts" ]; then
         # ── TTS Tests ──
         local_total=1
 
-        result=$(curl -sf "$BASE/v1/audio/speech" \
+        wav=$(mktemp)
+        curl -sf "$BASE/v1/audio/speech" \
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $AUTH" \
-            -d "{\"model\":\"$MODEL\",\"input\":\"Hello from NovaMLX.\",\"voice\":\"Tingting\",\"response_format\":\"wav\"}" 2>/dev/null | \
-            python3 -c "
-import sys
-data = sys.stdin.buffer.read()
-assert len(data) > 44, f'audio too short ({len(data)} bytes)'
-assert data[:4] == b'RIFF', f'not WAV ({data[:8]!r})'
-" 2>&1)
-        if [ $? -eq 0 ]; then log_pass "Audio speech synthesis"; ((local_pass++)); else log_fail "Audio speech synthesis" "$result"; ((local_fail++)); fi
+            -d "{\"model\":\"$MODEL\",\"input\":\"Hello from NovaMLX.\",\"voice\":\"Tingting\",\"response_format\":\"wav\"}" -o "$wav" 2>/dev/null
+        size=$(wc -c < "$wav" | tr -d ' '); magic=$(head -c 4 "$wav"); rm -f "$wav"
+        if [ "$size" -gt 44 ] && [ "$magic" = "RIFF" ]; then log_pass "Audio speech synthesis"; ((local_pass++)); else log_fail "Audio speech synthesis" "not a WAV (${size} bytes)"; ((local_fail++)); fi
 
     elif [ "$MTYPE" = "embedding" ]; then
         # ── Embedding Tests ──
@@ -252,16 +213,7 @@ assert data[:4] == b'RIFF', f'not WAV ({data[:8]!r})'
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $AUTH" \
             -d "{\"model\":\"$MODEL\",\"input\":\"hello world\"}" 2>/dev/null | \
-            python3 -c "
-import json,sys; r=json.load(sys.stdin)
-assert 'data' in r and len(r['data']) > 0, f'no data: {list(r.keys())}'
-emb = r['data'][0]
-assert emb.get('object') == 'embedding', f'wrong object type: {emb.get(\"object\")}'
-assert 'embedding' in emb, 'no embedding vector'
-vec = emb['embedding']
-assert isinstance(vec, list) and len(vec) > 0, f'empty embedding vector'
-assert isinstance(vec[0], float), f'vector element not float: {type(vec[0])}'
-" 2>&1)
+            jq -e '.data[0] | .object == "embedding" and (.embedding | type == "array" and length > 0 and (.[0] | type == "number"))' 2>&1)
         if [ $? -eq 0 ]; then log_pass "Embedding generation"; ((local_pass++)); else log_fail "Embedding generation" "$result"; ((local_fail++)); fi
 
     else
@@ -273,12 +225,7 @@ assert isinstance(vec[0], float), f'vector element not float: {type(vec[0])}'
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $AUTH" \
             -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 2+2? Answer briefly.\"}],\"max_tokens\":100}" 2>/dev/null | \
-            python3 -c "
-import json,sys; r=json.load(sys.stdin)
-c=r['choices'][0]; t=r['usage']['completion_tokens']; f=c['finish_reason']
-assert f in ('stop','length'), f'finish={f}'
-assert t>0, f'tokens={t}'
-" 2>&1)
+            jq -e '(.choices[0].finish_reason | IN("stop", "length")) and .usage.completion_tokens > 0' 2>&1)
         if [ $? -eq 0 ]; then log_pass "OpenAI non-stream"; ((local_pass++)); else log_fail "OpenAI non-stream" "$result"; ((local_fail++)); fi
 
         # T2: OpenAI Streaming
@@ -286,18 +233,8 @@ assert t>0, f'tokens={t}'
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $AUTH" \
             -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 2+2? Answer briefly.\"}],\"max_tokens\":100,\"stream\":true}" 2>/dev/null | \
-            python3 -c "
-import sys,json
-chunks=[]
-for line in sys.stdin:
-    l=line.strip()
-    if l.startswith('data: ') and l!='data: [DONE]':
-        try: chunks.append(json.loads(l[6:]))
-        except: pass
-c=any(c.get('choices',[{}])[0].get('delta',{}).get('content') for c in chunks)
-d=any(c.get('choices',[{}])[0].get('finish_reason') for c in chunks)
-assert d and c, f'content={c} done={d} chunks={len(chunks)}'
-" 2>&1)
+            sed -n 's/^[[:space:]]*data: //p' | grep -v '^\[DONE\]' | \
+            jq -se 'any(.[]; .choices[0].finish_reason) and any(.[]; .choices[0].delta.content | . != null and . != "")' 2>&1)
         if [ $? -eq 0 ]; then log_pass "OpenAI streaming"; ((local_pass++)); else log_fail "OpenAI streaming" "$result"; ((local_fail++)); fi
 
         # T3: Anthropic Non-Streaming
@@ -306,29 +243,16 @@ assert d and c, f'content={c} done={d} chunks={len(chunks)}'
             -H "Authorization: Bearer $AUTH" \
             -H "anthropic-version: 2023-06-01" \
             -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 2+2? Answer briefly.\"}],\"max_tokens\":100}" 2>/dev/null | \
-            python3 -c "
-import json,sys; r=json.load(sys.stdin)
-blocks=[b['type'] for b in r.get('content',[])]
-stop=r.get('stop_reason','')
-assert stop in ('stop','end_turn','max_tokens','length'), f'blocks={blocks} stop={stop}'
-assert len(blocks)>0, f'empty content blocks'
-" 2>&1)
+            jq -e '(.stop_reason | IN("stop", "end_turn", "max_tokens", "length")) and ((.content // []) | length > 0)' 2>&1)
         if [ $? -eq 0 ]; then log_pass "Anthropic non-stream"; ((local_pass++)); else log_fail "Anthropic non-stream" "$result"; ((local_fail++)); fi
 
         # T4: Anthropic Streaming
-        result=$(curl -sf "$BASE/v1/messages" \
+        raw=$(curl -sf "$BASE/v1/messages" \
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $AUTH" \
             -H "anthropic-version: 2023-06-01" \
-            -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 2+2? Answer briefly.\"}],\"max_tokens\":100,\"stream\":true}" 2>/dev/null | \
-            python3 -c "
-import sys,json
-raw=sys.stdin.read()
-s='message_stop' in raw
-t='text_delta' in raw or 'thinking_delta' in raw
-assert s and t, f'text={t} stop={s} raw_len={len(raw)}'
-" 2>&1)
-        if [ $? -eq 0 ]; then log_pass "Anthropic streaming"; ((local_pass++)); else log_fail "Anthropic streaming" "$result"; ((local_fail++)); fi
+            -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 2+2? Answer briefly.\"}],\"max_tokens\":100,\"stream\":true}" 2>/dev/null)
+        if [[ "$raw" == *message_stop* && ( "$raw" == *text_delta* || "$raw" == *thinking_delta* ) ]]; then log_pass "Anthropic streaming"; ((local_pass++)); else log_fail "Anthropic streaming" "text/stop events missing (raw_len=${#raw})"; ((local_fail++)); fi
     fi
 
     # 3. Unload
