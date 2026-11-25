@@ -56,7 +56,7 @@ curl http://127.0.0.1:6590/v1/chat/completions \
 
 Replace `adaptive_verify` with `fixed` for the fixed block. Compare `draft`, `verified`, and `accepted` in the log. To turn it off for the process, set `NOVAMLX_ADAPTIVE_VERIFY=fixed` when launching NovaMLX.
 
-For a repeated adaptive-versus-fixed measurement on a Mac, use `Scripts/adaptive-verify-ab.py`. Restart NovaMLX with `NOVAMLX_ADAPTIVE_VERIFY_CALIBRATION_PATH` set so the run has its own calibration file. The script warms up on the fixed block (those labels teach the online temperatures), then measures both modes and writes decode tok/s and accept rate. See [speculative decoding](../features/speculative-decoding.md).
+For a repeated adaptive-versus-fixed measurement on a Mac, use `Scripts/adaptive-verify-ab.swift`. Restart NovaMLX with `NOVAMLX_ADAPTIVE_VERIFY_CALIBRATION_PATH` set so the run has its own calibration file. The script warms up on the fixed block (those labels teach the online temperatures), then measures both modes and writes decode tok/s and accept rate. See [speculative decoding](../features/speculative-decoding.md).
 
 ## Limits / out of scope
 

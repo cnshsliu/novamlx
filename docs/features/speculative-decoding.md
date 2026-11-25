@@ -84,7 +84,7 @@ rm -f "$NOVAMLX_ADAPTIVE_VERIFY_CALIBRATION_PATH"
 # Launch the host from this environment (a Finder launch does not see the variable).
 # Load the target. The companion stays on disk; pass it as --draft.
 
-python3 Scripts/adaptive-verify-ab.py \
+swift Scripts/adaptive-verify-ab.swift \
   --model <target-id> \
   --draft <dflash2-or-dspark-id>
 ```
