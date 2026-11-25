@@ -40,8 +40,10 @@ IMG=$(base64 -i photo.jpg | tr -d '\n')
 curl http://127.0.0.1:6590/v1/images/matting \
   -H "Authorization: Bearer $NOVA_API_KEY" \
   -H "Content-Type: application/json" \
-  -d "{\"model\":\"ZhengPeng7/BiRefNet-portrait\",\"image\":\"$IMG\"}" \
-  | python3 -c "import json,sys,base64; d=json.load(sys.stdin); [open(x['kind']+'.png','wb').write(base64.b64decode(x['b64_json'])) for x in d['data']]"
+  -d "{\"model\":\"ZhengPeng7/BiRefNet-portrait\",\"image\":\"$IMG\"}" > matting.json
+for kind in $(jq -r '.data[].kind' matting.json); do
+  jq -r --arg k "$kind" '.data[] | select(.kind == $k) | .b64_json' matting.json | base64 -d > "$kind.png"
+done
 ```
 
 得到 `mask.png`（灰度）与 `cutout.png`（透明底）。只要其中一个时传 `"include": ["cutout"]`。
