@@ -73,18 +73,18 @@ Per-feature docs, one page each: **[Feature index](docs/features/README.md)**（
 
 - **Universal**: hooks on `SwitchLinear` + `Linear` (the universal MoE + dense primitives) — any of ~25 mlx-swift-lm model classes works automatically, zero per-model code
 - **Both strategies**: dense (`.layer`) for Llama/Mistral/Gemma/Phi/Qwen-dense, MoE (`.expert`) for V4/Bailing/Qwen3-MoE/PhiMoE/DeepseekV3
-- **Transparent**: convert any model dir via `scripts/expert_shard_layout.py`, then load normally — no API changes
+- **Transparent**: convert a downloaded model in place with the built-in Swift converter (Models page → Convert to TIE, or the admin API below), then load normally — no API changes
 - **Production-validated**: live worker process, 252 lazy QuantizedLinear loads via sync hooks, byte-identical output vs eager baseline
 
 ### Quick conversion
 
 ```bash
-python3 scripts/expert_shard_layout.py \
-  --src ~/.nova/models/YourModel-4bit \
-  --dst ~/.nova/models/YourModel-4bit.tiered
+curl -X POST http://127.0.0.1:6591/admin/models/tie/convert \
+  -H "Authorization: Bearer $NOVA_API_KEY" -H "Content-Type: application/json" \
+  -d '{"modelId":"org/YourModel-4bit"}'
 ```
 
-Then load `YourModel-4bit.tiered` as usual. NovaMLX detects `tier-manifest.json` and activates TIE automatically.
+Unload the model first. Conversion writes `tier0.safetensors`, `tie-shards/` and `tier-manifest.json` into the model directory and moves the original shards to `source-shards/` (Remove TIE restores them). NovaMLX detects `tier-manifest.json` and activates TIE automatically. Models larger than the GPU budget are converted automatically on load.
 
 📖 **Full architecture**: see the design plan in `/Volumes/WD/claude-data/plans/mac-ollama-omlx-bubbly-raccoon.md` (or `project-novamlx-tie.md` in the dev memory).
 

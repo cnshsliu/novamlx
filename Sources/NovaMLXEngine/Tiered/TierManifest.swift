@@ -2,7 +2,8 @@ import Foundation
 
 // NovaMLX-TIE: Tiered Inference Engine
 //
-// Manifest produced by `scripts/expert_shard_layout.py`. Describes the on-disk
+// Manifest produced by `ExpertShardConverter` (older dirs: the retired
+// expert_shard_layout.py). Describes the on-disk
 // layout of a model that has been split into tiered shards:
 //   - tier0.safetensors               shared weights (always resident)
 //   - expert.L{NN}.E{NNN}.safetensors  per-expert weights (MoE strategy)
@@ -190,7 +191,7 @@ public enum TierManifestLoader {
     }
 
     /// True iff the directory has a tier-manifest.json (i.e., was produced by
-    /// `expert_shard_layout.py`).
+    /// `ExpertShardConverter`).
     public static func isTiered(_ modelDir: URL) -> Bool {
         FileManager.default.fileExists(
             atPath: modelDir.appendingPathComponent("tier-manifest.json").path

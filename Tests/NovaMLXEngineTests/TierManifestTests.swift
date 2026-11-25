@@ -23,7 +23,7 @@ final class TierManifestTests: XCTestCase {
     func testDenseManifestParses() throws {
         let url = URL(fileURLWithPath: "/Volumes/WD/nova-models/Qwen3-8B-4bit.tiered")
         guard FileManager.default.fileExists(atPath: url.path) else {
-            throw XCTSkip("Qwen3-8B-4bit.tiered not present — run expert_shard_layout.py first")
+            throw XCTSkip("Qwen3-8B-4bit.tiered not present — convert it with ExpertShardConverter (admin /admin/models/tie/convert) first")
         }
         let manifest = try TierManifestLoader.loadIfPresent(modelDir: url)
         XCTAssertNotNil(manifest, "tier-manifest.json should exist")
@@ -171,7 +171,7 @@ final class TierManifestTests: XCTestCase {
         // is visible after bind. Then readLayer works from tie-shards/.
         let modelDir = URL(fileURLWithPath: "/Volumes/WD/nova-models/Qwen3-8B-4bit.tiered")
         guard FileManager.default.fileExists(atPath: modelDir.path) else {
-            throw XCTSkip("Qwen3-8B-4bit.tiered not present — run expert_shard_layout.py first")
+            throw XCTSkip("Qwen3-8B-4bit.tiered not present — convert it with ExpertShardConverter (admin /admin/models/tie/convert) first")
         }
         guard let manifest = try TierManifestLoader.loadIfPresent(modelDir: modelDir) else {
             XCTFail("tier-manifest.json missing in \(modelDir.path)")
@@ -231,7 +231,7 @@ final class TierManifestTests: XCTestCase {
         // Verify expert strategy bind moves per-expert files to tie-shards/.
         let modelDir = URL(fileURLWithPath: "/Volumes/WD/nova-models/Qwen3.6-35B-A3B-4bit.tiered")
         guard FileManager.default.fileExists(atPath: modelDir.path) else {
-            throw XCTSkip("Qwen3.6-35B-A3B-4bit.tiered not present — run expert_shard_layout.py first")
+            throw XCTSkip("Qwen3.6-35B-A3B-4bit.tiered not present — convert it with ExpertShardConverter (admin /admin/models/tie/convert) first")
         }
         guard let manifest = try TierManifestLoader.loadIfPresent(modelDir: modelDir) else {
             XCTFail("tier-manifest.json missing in \(modelDir.path)")

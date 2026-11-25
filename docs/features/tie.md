@@ -22,7 +22,7 @@ NovaMLX-TIE（Tiered Inference Engine）把权重分成 wired / LRU / SSD mmap �
 
 - 挂在 `SwitchLinear` 与 `Linear` 上。README 写约 25 个 mlx-swift-lm 模型类可以自动套用，不必按模型写代码。
 - 稠密策略 `.layer`：Llama / Mistral / Gemma / Phi / Qwen-dense。专家策略 `.expert`：V4 / Bailing / Qwen3-MoE / PhiMoE / DeepseekV3。
-- 用 `scripts/expert_shard_layout.py` 转换目录后按普通方式加载。出现 `tier-manifest.json` 时自动启用 TIE。请求 API 不变。
+- 用内置的 Swift 转换器原地转换（模型页「Convert to TIE」，或下面的 admin API），然后按普通方式加载。出现 `tier-manifest.json` 时自动启用 TIE。请求 API 不变。超过 GPU 预算的模型在加载时会自动转换。
 - README 记载的生产验证：真实 worker 进程、252 次 lazy `QuantizedLinear` 加载（sync hooks）、相对 eager 基线逐字节一致。
 
 `features.md` 与 `features.zh-CN.md` 的目录没有 TIE 专节。本页只转述根 README。
@@ -30,12 +30,12 @@ NovaMLX-TIE（Tiered Inference Engine）把权重分成 wired / LRU / SSD mmap �
 ## How to try
 
 ```bash
-python3 scripts/expert_shard_layout.py \
-  --src ~/.nova/models/YourModel-4bit \
-  --dst ~/.nova/models/YourModel-4bit.tiered
+curl -X POST http://127.0.0.1:6591/admin/models/tie/convert \
+  -H "Authorization: Bearer $NOVA_API_KEY" -H "Content-Type: application/json" \
+  -d '{"modelId":"org/YourModel-4bit"}'
 ```
 
-然后按平常方式加载 `YourModel-4bit.tiered`。
+先卸载该模型。转换会在模型目录里写入 `tier0.safetensors`、`tie-shards/` 和 `tier-manifest.json`，原始分片移到 `source-shards/`（Remove TIE 可还原）。转换完成后按平常方式加载同一个模型 id。
 
 ## Limits / notes
 
