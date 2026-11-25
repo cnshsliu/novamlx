@@ -54,7 +54,7 @@ extension CatalogFile {
         return data
     }
 
-    /// Same rules as `catalog/admin.py` `validate()`.
+    /// Validation rules for catalog/models.json edits from the in-app catalog admin.
     public func validate() -> [String] {
         var errors: [String] = []
         if schemaVersion != 1 {
