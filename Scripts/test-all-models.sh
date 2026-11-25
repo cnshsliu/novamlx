@@ -234,7 +234,7 @@ for ENTRY in $DOWNLOADED; do
             -H "Authorization: Bearer $AUTH" \
             -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 2+2? Answer briefly.\"}],\"max_tokens\":100,\"stream\":true}" 2>/dev/null | \
             sed -n 's/^[[:space:]]*data: //p' | grep -v '^\[DONE\]' | \
-            jq -se 'any(.[]; .choices[0].finish_reason) and any(.[]; .choices[0].delta.content | . != null and . != "")' 2>&1)
+            jq -Rne '[inputs | fromjson?] | any(.[]; .choices[0].finish_reason) and any(.[]; .choices[0].delta.content | . != null and . != "")' 2>&1)
         if [ $? -eq 0 ]; then log_pass "OpenAI streaming"; ((local_pass++)); else log_fail "OpenAI streaming" "$result"; ((local_fail++)); fi
 
         # T3: Anthropic Non-Streaming
