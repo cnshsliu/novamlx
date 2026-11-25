@@ -12,10 +12,10 @@ Maintainers on Apple Silicon who want a fast gate before merging engine/Metal ch
 
 | Piece | Role |
 |-------|------|
-| `Scripts/regression-suite.yaml` | Core vs optional models, ports, auth fallback, tolerance |
-| `Scripts/regression-perf-gate.py` | Driver: health → unload loaded-only → load → ready → warm → measure → correctness → unload |
+| `Scripts/regression-suite.json` | Core vs optional models, ports, auth fallback, tolerance (`note` keys are comments) |
+| `Scripts/regression-perf-gate.swift` | Swift script driver: health → unload loaded-only → load → ready → warm → measure → correctness → unload |
 | `Scripts/regression-baselines.json` | Per-model `decode_tps` baselines (`version` + `models`) |
-| `Scripts/regression-perf-gate.sh` | Wrapper; picks PATH/Homebrew `python3` with PyYAML; defaults to `--suite core` |
+| `Scripts/regression-perf-gate.sh` | Wrapper; runs the driver with `swift`; defaults to `--suite core` (or `SUITE=`) |
 
 ### Suites
 
@@ -29,7 +29,7 @@ OCR uses the chat path with `document parsing.` plus an inline `image_url` data 
 
 ### Auth and ports
 
-- Inference `http://127.0.0.1:6590`, admin `http://127.0.0.1:6591` (overridable in the YAML)
+- Inference `http://127.0.0.1:6590`, admin `http://127.0.0.1:6591` (overridable in the suite JSON)
 - API key: `NOVA_API_KEY` → else enabled `primary` key in `~/.nova/nova_config.db` → else `abcd1234`
 
 ### Load / unload / readiness
@@ -46,7 +46,7 @@ OCR uses the chat path with `document parsing.` plus an inline `image_url` data 
 - **decode_tps regression** → non-zero when measured tok/s is more than **8%** below baseline (`tolerance.default`). `--strict` tightens to **5%**. Skipped for OCR / unreliable decode walls (`decode_wall < 50ms`)
 - **Higher tok/s** always passes
 - **No baseline yet** → warning only (unless correctness failed); seed with `--seed-baseline` (LLM only)
-- **`--seed-baseline`** refuses suspiciously low `decode_tps` (contention artifacts): will not overwrite an existing baseline with a drop beyond ~40%, and honors per-model **`min_seed_decode_tps`** from `Scripts/regression-suite.yaml` (e.g. Flint 100, Qwen3-8B 50) — no hardcoded global floors in the gate script. **Do not commit** machine-local baselines from a contended gate run unless they are intentional quiet seeds.
+- **`--seed-baseline`** refuses suspiciously low `decode_tps` (contention artifacts): will not overwrite an existing baseline with a drop beyond ~40%, and honors per-model **`min_seed_decode_tps`** from `Scripts/regression-suite.json` (e.g. Flint 100, Qwen3-8B 50) — no hardcoded global floors in the gate script. **Do not commit** machine-local baselines from a contended gate run unless they are intentional quiet seeds.
 
 Results land in `~/.nova/regression/results-<gitsha>-<timestamp>.json`.
 
@@ -55,7 +55,7 @@ Results land in `~/.nova/regression/results-<gitsha>-<timestamp>.json`.
 NovaMLX must already be running on this Mac.
 
 ```bash
-# Default core gate (uses Homebrew/PATH python3 with PyYAML)
+# Default core gate (needs the Swift toolchain only)
 ./Scripts/regression-perf-gate.sh
 
 # First time (or after intentional speedups): write baselines from this machine
@@ -67,10 +67,10 @@ SUITE=optional ./Scripts/regression-perf-gate.sh
 ./Scripts/regression-perf-gate.sh --strict
 ```
 
-Model weight paths in the YAML point at the maintainer Mac layout (`/Users/lucas/Models/...`, `/Volumes/Samsung768/Models/...`). Use `--skip-missing-path` to skip entries whose directory is absent.
+Model weight paths in the suite JSON point at the maintainer Mac layout (`/Users/lucas/Models/...`, `/Volumes/Samsung768/Models/...`). Use `--skip-missing-path` to skip entries whose directory is absent.
 
 ## Notes
 
-Patterned on `Scripts/post_reboot_8bit_bench.py` (stream chat decode_tps math for measure, admin load/unload, `enable_thinking: false` default). This gate does not start NovaMLX and does not wait for Apple Silicon CI.
+Uses stream chat `decode_tps` math for measure, admin load/unload, and an `enable_thinking: false` default. This gate does not start NovaMLX and does not wait for Apple Silicon CI.
 
 **Readiness API:** `loaded` = resident/serving (aligned with `/health.loadedModels`). `companionReady` = on-disk speculative draft available as an accelerator, **not** chat-ready. `/health` also reports `companionReadyCount`. The gate waits on truthful `loaded` + health; companion-id filtering remains only as a legacy guard.

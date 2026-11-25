@@ -27,4 +27,4 @@ Never treat **`companionReady` alone** as ready for chat/completions.
 
 ## Related
 
-`Scripts/regression-perf-gate.py` waits on the truthful `loaded` + health signal; companion-id filtering remains only as a legacy guard.
+`Scripts/regression-perf-gate.swift` waits on the truthful `loaded` + health signal; companion-id filtering remains only as a legacy guard.

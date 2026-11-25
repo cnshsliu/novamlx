@@ -1,0 +1,94 @@
+{
+  "note": "NovaMLX Mac-local regression + performance gate suite. Core models are the default tok/s gate. Optional models are for longer runs and are excluded from the default decode_tps gate. Keys named note are ignored by Scripts/regression-perf-gate.swift.",
+  "version": 1,
+  "ports": {
+    "inference": 6590,
+    "admin": 6591
+  },
+  "auth": {
+    "note": "NOVA_API_KEY env, else sqlite ~/.nova/nova_config.db primary key, else this local-dev fallback (same as Scripts/run-e2e-tests.sh).",
+    "env": "NOVA_API_KEY",
+    "fallback": "abcd1234"
+  },
+  "tolerance": {
+    "note": "Fail when measured decode_tps is more than this fraction below baseline. Improvements always pass. The gate uses default (8%) unless --strict, which uses decode_tps_min (5%).",
+    "decode_tps_min": 0.05,
+    "decode_tps_max": 0.08,
+    "default": 0.08
+  },
+  "defaults": {
+    "warm_max_tokens": 16,
+    "measure_max_tokens": 128,
+    "measure_runs": 2,
+    "load_timeout_s": 3600,
+    "chat_timeout_s": 600
+  },
+  "core": [
+    {
+      "id": "RecursiveSI/flint-int4",
+      "kind": "llm",
+      "path": "/Users/lucas/Models/RecursiveSI/flint-int4",
+      "prompt": "What is 17*23? Reply with the product only.",
+      "expect_contains": ["391"],
+      "temperature": 0,
+      "enable_thinking": false,
+      "min_seed_decode_tps": 100,
+      "note": "enable_thinking false so CoT does not burn max_tokens before the answer. Quiet Mac ~260 tok/s; min_seed_decode_tps rejects contention artifacts when seeding."
+    },
+    {
+      "id": "mlx-community/Qwen3-8B-4bit",
+      "kind": "llm",
+      "path": "/Volumes/Samsung768/Models/mlx-community/Qwen3-8B-4bit",
+      "prompt": "What is 17*23? Reply with the product only.",
+      "expect_contains": ["391"],
+      "temperature": 0,
+      "enable_thinking": false,
+      "min_seed_decode_tps": 50,
+      "note": "A distinctive product avoids a weak expect_contains like \"4\" matching CoT text. Quiet Mac ~74-92 tok/s; rejects ~33 contention seeds."
+    },
+    {
+      "id": "baidu/Unlimited-OCR-2",
+      "kind": "ocr",
+      "path": "/Volumes/Samsung768/Models/baidu/Unlimited-OCR-2",
+      "ocr_prompt": "document parsing.",
+      "expect_nonempty": true,
+      "expect_has_digit": true,
+      "temperature": 0,
+      "max_tokens": 512,
+      "gate_decode_tps": false,
+      "note": "Chat path: user text plus an image_url data URL (base64 PNG). Unlimited-OCR-2 returns PAGE/BLOCK markup, not plain 391, so correctness is non-empty text with at least one digit. Not part of the decode_tps gate (vendor dumps often have ~0 decode wall)."
+    }
+  ],
+  "optional": [
+    {
+      "id": "mlx-community/Qwen3.8-27B-8bit",
+      "kind": "llm",
+      "path": "/Volumes/Samsung768/Models/mlx-community/Qwen3.8-27B-8bit",
+      "prompt": "What is 17*23? Reply with the product only.",
+      "expect_contains": ["391"],
+      "temperature": 0,
+      "enable_thinking": false,
+      "load_timeout_s": 3600
+    },
+    {
+      "id": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "kind": "llm",
+      "path": "/Volumes/Samsung768/Models/mlx-community/Qwen3.6-35B-A3B-4bit",
+      "prompt": "What is 17*23? Reply with the product only.",
+      "expect_contains": ["391"],
+      "temperature": 0,
+      "enable_thinking": false,
+      "load_timeout_s": 3600
+    },
+    {
+      "id": "pipenetwork/GLM-5.3-Flash-REAP50-MLX-mixed-4_8bit",
+      "kind": "llm",
+      "path": "/Volumes/Samsung768/Models/pipenetwork/GLM-5.3-Flash-REAP50-MLX-mixed-4_8bit",
+      "prompt": "What is 17*23? Reply with the product only.",
+      "expect_contains": ["391"],
+      "temperature": 0,
+      "enable_thinking": false,
+      "load_timeout_s": 7200
+    }
+  ]
+}
