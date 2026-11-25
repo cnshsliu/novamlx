@@ -1,4 +1,4 @@
-<!-- Generated from catalog/models.json by Scripts/generate-supported-models-doc.py. Do not edit the tables by hand. -->
+<!-- Generated from catalog/models.json by Scripts/generate-supported-models-doc.swift. Do not edit the tables by hand. -->
 
 # Supported models
 
@@ -6,7 +6,7 @@
 
 "Supported" means an id in [Exact weights](#exact-weights). That id is the same string as `nova download <id>`. A repo with a similar name and a different id may fail to load.
 
-This page matches the in-app catalog. Data date 2026-10-28. `verified` entries have been tested; `preview` is in the catalog and is not marked verified. `unsupported` is listed at the end, and NovaMLX will not download or load it.
+This page matches the in-app catalog. Data date 2026-10-29. `verified` entries have been tested; `preview` is in the catalog and is not marked verified. `unsupported` is listed at the end, and NovaMLX will not download or load it.
 
 ## Download
 
@@ -149,4 +149,4 @@ Ids with status `unsupported` stay in the catalog so they can be recognized. Nov
 
 - `mzbac/flux1.schnell.4bit.mlx` — Not supported. Quantized FLUX.1 schnell crashes in VAE decode on NovaMLX. Use FLUX.2 Klein instead.
 
-Tables are generated from [`catalog/models.json`](../../catalog/models.json) (`updatedAt` 2026-10-28). Regenerate with `python3 Scripts/generate-supported-models-doc.py`.
+Tables are generated from [`catalog/models.json`](../../catalog/models.json) (`updatedAt` 2026-10-29). Regenerate with `swift Scripts/generate-supported-models-doc.swift`.
