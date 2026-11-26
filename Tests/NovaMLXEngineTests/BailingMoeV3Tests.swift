@@ -46,3 +46,43 @@ struct BailingMoeV3Tests {
             == MLX.argMax(expected, axis: -1).asArray(Int32.self))
     }
 }
+
+/// Manual real-weight smoke test:
+/// `NOVA_LING3_MODEL=/Volumes/WD/nova-models/teejer/Ling-3.2-air-mlx ./build.sh test --filter BailingMoeV3RealTests`
+@Suite("Ling 3.x real weights")
+struct BailingMoeV3RealTests {
+    @Test("greedy chat produces text")
+    func greedyChat() async throws {
+        guard let path = ProcessInfo.processInfo.environment["NOVA_LING3_MODEL"] else { return }
+        await CustomModelRegistration.ensureRegistered()
+        let t0 = Date()
+        let container = try await LLMModelFactory.shared.loadContainer(
+            from: URL(fileURLWithPath: path), using: MLXEngine.tokenizerLoader)
+        print("LING3-LOAD \(Date().timeIntervalSince(t0))s")
+        let tokenizer = await container.tokenizer
+        let ids = try tokenizer.applyChatTemplate(
+            messages: [["role": "user", "content": "What is the capital of France? Answer in one short sentence."]],
+            tools: nil, additionalContext: ["enable_thinking": false])
+        let result = try await container.perform { context -> ([Int], Double, Double) in
+            #expect(context.model is BailingMoeV3Model)
+            let caches = try context.model.newCache(parameters: nil)
+            let p0 = Date()
+            var logits = context.model(MLXArray(ids.map { Int32($0) }).reshaped(1, -1), cache: caches)
+            var next = argMax(logits[0, -1]).item(Int.self)
+            let prefill = Date().timeIntervalSince(p0)
+            var out = [next]
+            let d0 = Date()
+            for _ in 0..<40 {
+                logits = context.model(MLXArray(Int32(next)).reshaped(1, 1), cache: caches)
+                next = argMax(logits[0, -1]).item(Int.self)
+                out.append(next)
+                if next == 156895 || next == 156892 { break }
+            }
+            return (out, prefill, Double(out.count - 1) / Date().timeIntervalSince(d0))
+        }
+        let text = tokenizer.decode(tokenIds: result.0)
+        print("LING3-PROMPT \(ids.count) tokens, prefill \(result.1)s, decode \(result.2) tok/s")
+        print("LING3-OUT: \(text)")
+        #expect(text.lowercased().contains("paris"))
+    }
+}
