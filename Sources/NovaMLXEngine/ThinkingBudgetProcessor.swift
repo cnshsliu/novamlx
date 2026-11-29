@@ -196,8 +196,11 @@ public final class ThinkingBudgetProcessor: LogitProcessor, @unchecked Sendable 
 /// unsupported; see HF discussion #12). NovaMLX used to smart-default a cap
 /// for every model `detectThinkingModel` accepts, which forced `</think>` on
 /// long Flint chain-of-thought. Flint therefore gets no automatic cap when
-/// the client omits `thinking_budget`. An explicit budget (`> 0`) is still a
-/// product opt-in for Flint and for every other family. `0` and
+/// the client omits `thinking_budget`. Ling 3.x (Bailing) gets none either:
+/// it closes its own thinking, its template offers `enable_thinking=false`
+/// for clients that want none, and the 128–256-token cap cut the reasoning
+/// mid-thought so the plan leaked into the answer. An explicit budget (`> 0`)
+/// is still a product opt-in for every family. `0` and
 /// `enableThinking == false` remain opt-outs.
 enum ThinkingBudgetPolicy {
 
@@ -205,7 +208,7 @@ enum ThinkingBudgetPolicy {
     /// id is a Flint repo (`RecursiveSI/flint-int4`, `mlx-community/flint-…`).
     /// A resolved non-Flint family always keeps the automatic cap.
     static func allowsAutomaticBudget(family: ModelFamily?, modelId: String = "") -> Bool {
-        if family == .flint { return false }
+        if family == .flint || family == .bailing { return false }
         if family == nil || family == .other {
             return !looksLikeFlintModelId(modelId)
         }

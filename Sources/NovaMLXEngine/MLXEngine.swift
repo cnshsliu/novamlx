@@ -382,6 +382,14 @@ public final class ModelContainer: @unchecked Sendable {
             "\"<think>\"",
             "'<thinking>'",
             "\"<thinking>\"",
+            // Ling 3.x (Bailing V3) puts the newline BEFORE the tag:
+            // `{{- '<role>ASSISTANT</role>' }}{%- if enable_thinking %}{{- '\n<think>' }}`.
+            // The closing quote right after `>` keeps the closed form
+            // `'\n<think></think>'` from counting as an open injection.
+            "'\\n<think>'",
+            "\"\\n<think>\"",
+            "'\\n<thinking>'",
+            "\"\\n<thinking>\"",
         ]
         var hasInjectedOpen = injectionLiterals.contains(where: { template.contains($0) })
         // Fixture / pre-rendered shape: actual newline after `<think>`.
@@ -390,7 +398,8 @@ public final class ModelContainer: @unchecked Sendable {
             // String.range(of:) for clarity over manual byte-walking. This
             // handles the test-fixture style (Swift triple-quoted literal
             // where `\n` is interpreted at parse time).
-            if template.contains("<think>\n") || template.contains("<thinking>\n") {
+            if template.contains("<think>\n") || template.contains("<thinking>\n")
+                || template.contains("\n<think>") || template.contains("\n<thinking>") {
                 hasInjectedOpen = true
             }
         }
@@ -410,6 +419,8 @@ public final class ModelContainer: @unchecked Sendable {
                 }
                     || generationBlock.contains("<think>\n")
                     || generationBlock.contains("<thinking>\n")
+                    || generationBlock.contains("\n<think>")
+                    || generationBlock.contains("\n<thinking>")
                 if !injectedInGenerationBlock {
                     NovaMLXLog.info("[isImplicitThinkingModel] \(modelId): `<think>` only in history rendering, generation block clean → false (explicit)")
                     return false
@@ -435,7 +446,9 @@ public final class ModelContainer: @unchecked Sendable {
         //    EXPLICIT. A default-TRUE condition flips both.
         if hasInjectedOpen, let genRange = template.range(of: "add_generation_prompt") {
             let generationBlock = String(template[genRange.upperBound...])
-            if let defaultOpen = Self.thinkInjectionDefaultOpen(inGenerationBlock: generationBlock), !defaultOpen {
+            if let defaultOpen = Self.thinkInjectionDefaultOpen(
+                inGenerationBlock: generationBlock, template: template), !defaultOpen
+            {
                 NovaMLXLog.info("[isImplicitThinkingModel] \(modelId): open <think> only renders when a thinking-ON condition holds; default path renders close-only → false (explicit, chat mode)")
                 return false
             }
@@ -468,14 +481,18 @@ public final class ModelContainer: @unchecked Sendable {
     ///  - injection in the `else` branch → renders when the condition is false
     ///  - injection in the `if`/`elif` branch → renders when it is true
     ///  - `is undefined or` / `is not false` conditions default to TRUE, all
-    ///    others (undefined comparisons in Jinja) default to FALSE.
-    private static func thinkInjectionDefaultOpen(inGenerationBlock block: String) -> Bool? {
-        // Quoted Jinja literals only; the closed form `'<think>\n\n</think>'`
-        // does not contain them because the closing quote never follows the
-        // escape directly.
+    ///    others (undefined comparisons in Jinja) default to FALSE — except a bare
+    ///    `enable_thinking` flag in a template that first sets it to true
+    ///    (`{%- if enable_thinking is not defined %}{%- set enable_thinking = true %}`,
+    ///    the Ling 3.x shape), which also defaults to TRUE.
+    private static func thinkInjectionDefaultOpen(inGenerationBlock block: String, template: String) -> Bool? {
+        // Quoted Jinja literals only; the closed forms `'<think>\n\n</think>'` and
+        // `'\n<think></think>'` do not contain them: the closing quote never
+        // follows the escape, and it never follows the tag directly in the second.
         let openLiterals = [
             "'<think>\\n'", "\"<think>\\n\"", "'<thinking>\\n'", "\"<thinking>\\n\"",
             "'<think>'", "\"<think>\"", "'<thinking>'", "\"<thinking>\"",
+            "'\\n<think>'", "\"\\n<think>\"", "'\\n<thinking>'", "\"\\n<thinking>\"",
         ]
         guard let openRange = openLiterals.compactMap({ block.range(of: $0) })
             .min(by: { $0.lowerBound < $1.lowerBound }) else { return nil }
@@ -503,8 +520,15 @@ public final class ModelContainer: @unchecked Sendable {
             // Injection outside any conditional — always renders.
             return true
         }
-        let defaultTrue = innermost.condition.contains("is undefined or")
+        var defaultTrue = innermost.condition.contains("is undefined or")
             || innermost.condition.contains("is not false")
+        if !defaultTrue, innermost.condition.contains("enable_thinking"),
+           template.range(
+              of: #"\{%-?\s*set\s+enable_thinking\s*=\s*true\s*-?%\}"#,
+              options: .regularExpression) != nil
+        {
+            defaultTrue = true
+        }
         return innermost.sawElse ? !defaultTrue : defaultTrue
     }
 

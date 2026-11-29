@@ -9,7 +9,7 @@
 | 子系统 | 行为 |
 |--------|------|
 | **TurnStopProcessor** | 按模型定义停止 token 集（`<\|turn\|>`、`<\|end\|>` 等）；channel-thinking 模型排除 channel token |
-| **ThinkingParser** | 隐式 `<think>` 标签处理；显式 thinking_budget 透传 |
+| **ThinkingParser** | 隐式 `<think>` 标签处理（含 Ling 3.x 模板在生成提示末尾注入 `\n<think>` 的形状）；显式 `thinking_budget` 透传。Flint 与 Bailing（Ling）不自动封顶思考，否则 `</think>` 会被强制插入、计划文字漏进正文；要关思考传 `enable_thinking: false`（Ling 3.x 模板据此输出 `<think></think>`） |
 | **语义 vs. 协议 token** | 语义标签（`<think>`）透传；协议 token（`<\|turn\|>`）过滤 |
 | **按模型检测** | 每个 model ID 有 `isImplicitThinkingModel` 标记 |
 | **stop 前刷新** | 在发出 stop chunk 前先 flush 解析出的思考（Qwen3.6 流式修复） |

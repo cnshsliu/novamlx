@@ -6,7 +6,8 @@ import NovaMLXCore
 /// Detected chat template format from actual template content.
 /// Used for processor selection and fallback behavior for unknown families.
 public enum ChatTemplateFormat: Sendable, Equatable {
-    case turnRole      // <|turn>role\n  (Qwen3.6+, Bailing/Ling)
+    case turnRole      // <|turn>role\n  (Qwen3.6+, Ling 2.x)
+    case bailingRole   // <role>ASSISTANT</role> … <|role_end|>  (Ling 3.x / Bailing V3)
     case imStartEnd    // <|im_start|>role\n / <|im_end|>  (Qwen2/3/3.5, Llama)
     case startOfTurn   // <start_of_turn> / <end_of_turn>  (Gemma)
     case deepSeek      // ｜User｜ / ｜Assistant｜  (DeepSeek V4+)
@@ -19,6 +20,7 @@ public enum ChatTemplateFormat: Sendable, Equatable {
     public var label: String {
         switch self {
         case .turnRole:    return "turnRole"
+        case .bailingRole: return "bailingRole (Ling 3.x)"
         case .imStartEnd:  return "imStartEnd (ChatML)"
         case .startOfTurn: return "startOfTurn (Gemma)"
         case .deepSeek:    return "deepSeek"
@@ -57,6 +59,10 @@ public enum ChatTemplateFormat: Sendable, Equatable {
             // Bailing/Ling-style turn role: use markers that include the role marker
             // to disambiguate from semantic words. `<|turn>` followed by role is canonical.
             (.turnRole, ["<|turn>user", "<|turn>model", "<|turn>system", "<|turn>assistant", "<|/turn>"]),
+            // Ling 3.x (Bailing V3): XML-style role elements closed by <|role_end|>.
+            // `<role>` alone would match any XML-ish template, so require the
+            // role names the template spells in caps.
+            (.bailingRole, ["<role>ASSISTANT</role>", "<role>HUMAN</role>", "<role>SYSTEM</role>", "<role>OBSERVATION</role>", "<|role_end|>"]),
             // Canonical Qwen ChatML uses `<|im_start|>` (both pipes). The previous
             // implementation checked `<|im_start>` (one pipe) which never matched
             // and was masked only by family-first registry routing.
