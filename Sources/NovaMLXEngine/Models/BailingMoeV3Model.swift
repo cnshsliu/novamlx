@@ -9,6 +9,10 @@ import MLXLLM
 // (`expert_swiglu_limit_list` / `share_expert_swiglu_limit_list`).
 // Shares `model_type: bailing_hybrid` with Ling 2.x; see `isV3Config`.
 
+private func bailingV3Log(_ message: String) {
+    FileHandle.standardError.write(Data("[BailingMoeV3] \(message)\n".utf8))
+}
+
 // MARK: - Configuration
 
 public struct BailingMoeV3Configuration: Codable, Sendable {
@@ -228,7 +232,7 @@ private func bailingV3NormalizeQK(_ q: MLXArray, _ k: MLXArray, headDim: Int) ->
 
 // MARK: - KDA layer
 
-private final class BailingV3KDA: Module {
+final class BailingV3KDA: Module {
     let numHeads: Int
     let headDim: Int
     let projectionSize: Int
@@ -285,39 +289,53 @@ private final class BailingV3KDA: Module {
         return (silu(conv(input)), next)
     }
 
-    func callAsFunction(_ x: MLXArray, cache: MambaCache?) -> MLXArray {
-        let (batch, length) = (x.dim(0), x.dim(1))
+    /// Cache-free step. `convState` is the packed `[B, kernel-1, 3p]` history and
+    /// `recState` the `[B, Hv, Dv, Dk]` recurrent state (nil before the first token).
+    /// Returns the output and the two updated states, so the compiled decode path can
+    /// pass the state through its arguments instead of mutating a cache.
+    func forward(input: MLXArray, convState: MLXArray?, recState: MLXArray?) -> (
+        MLXArray, MLXArray, MLXArray
+    ) {
+        let (batch, length) = (input.dim(0), input.dim(1))
         let p = projectionSize
-        let packed = cache?[0]
-        let (q0, qNext) = causalConv(qConv, qProj(x), history: packed.map { $0[0..., 0..., 0..<p] })
-        let (k0, kNext) = causalConv(kConv, kProj(x), history: packed.map { $0[0..., 0..., p..<(2 * p)] })
-        let (v0, vNext) = causalConv(vConv, vProj(x), history: packed.map { $0[0..., 0..., (2 * p)..<(3 * p)] })
+        let (q0, qNext) = causalConv(qConv, qProj(input), history: convState.map { $0[0..., 0..., 0..<p] })
+        let (k0, kNext) = causalConv(kConv, kProj(input), history: convState.map { $0[0..., 0..., p..<(2 * p)] })
+        let (v0, vNext) = causalConv(vConv, vProj(input), history: convState.map { $0[0..., 0..., (2 * p)..<(3 * p)] })
         let shape = [batch, length, numHeads, headDim]
         let (q, k) = bailingV3NormalizeQK(q0.reshaped(shape), k0.reshaped(shape), headDim: headDim)
         let v = v0.reshaped(shape)
         let (output, state) = bailingV3GatedDelta(
             q: q, k: k, v: v,
-            a: fProj(x).reshaped(shape),
-            b: bProj(x),
+            a: fProj(input).reshaped(shape),
+            b: bProj(input),
             aLog: aLog.reshaped([numHeads, 1]),
             dtBias: dtBias.reshaped([numHeads, headDim]),
             lowerBound: lowerBound,
-            state: cache?[1])
-        if let cache {
-            cache[0] = concatenated([qNext, kNext, vNext], axis: -1)
-            cache[1] = state
-            cache.advance(length)
-        }
-        let gate = sigmoid(gProj(x).reshaped(shape).asType(.float32))
+            state: recState)
+        let gate = sigmoid(gProj(input).reshaped(shape).asType(.float32))
         let normed = oNorm(output)
         let gated = normed * gate.asType(normed.dtype)
-        return oProj(gated.reshaped([batch, length, p]))
+        return (
+            oProj(gated.reshaped([batch, length, p])),
+            concatenated([qNext, kNext, vNext], axis: -1),
+            state
+        )
+    }
+
+    func callAsFunction(_ x: MLXArray, cache: MambaCache?) -> MLXArray {
+        let (output, convState, recState) = forward(input: x, convState: cache?[0], recState: cache?[1])
+        if let cache {
+            cache[0] = convState
+            cache[1] = recState
+            cache.advance(x.dim(1))
+        }
+        return output
     }
 }
 
 // MARK: - MultiLinear (absorbed kv_b_proj)
 
-private final class BailingV3MultiLinear: Module, Quantizable {
+final class BailingV3MultiLinear: Module, Quantizable {
     let inputDims: Int
     let outputDims: Int
     let numHeads: Int
@@ -341,7 +359,7 @@ private final class BailingV3MultiLinear: Module, Quantizable {
 
 // MARK: - Gated MLA
 
-private final class BailingV3MLA: Module {
+final class BailingV3MLA: Module {
     let numHeads: Int
     let qkNope: Int
     let qkRope: Int
@@ -400,6 +418,35 @@ private final class BailingV3MLA: Module {
             dims: qkRope, base: args.ropeTheta, traditional: true,
             scalingConfig: args.ropeScaling, maxPositionEmbeddings: args.maxPositionEmbeddings)
         super.init()
+    }
+
+    /// Everything before the KV-cache write for the absorbed (decode) form:
+    /// `(queries [B,H,1,kv_lora_rank], q_pe, k_pe, kv latent, gate)`.
+    func projectPreRope(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray) {
+        let (batch, length) = (x.dim(0), x.dim(1))
+        let qFull = projectQueries(x)
+        let q = qFull.reshaped(batch, length, numHeads, qkHead).transposed(0, 2, 1, 3)
+        let qParts = split(q, indices: [qkNope], axis: -1)
+        let compressed = split(kvAProj(x), indices: [kvLoraRank], axis: -1)
+        let kvLatent = expandedDimensions(kvALayerNorm(compressed[0]), axis: 1)
+        let kPe = compressed[1].reshaped(batch, length, 1, qkRope).transposed(0, 2, 1, 3)
+        let gate = sigmoid(gProj(x).asType(.float32)).asType(qFull.dtype)
+        return (embedQ(qParts[0]), qParts[1], kPe, kvLatent, gate)
+    }
+
+    private func projectQueries(_ x: MLXArray) -> MLXArray {
+        if hasQLora, let qA = qAProj, let qN = qALayerNorm, let qB = qBProj {
+            return qB(qN(qA(x)))
+        }
+        return qProj!(x)
+    }
+
+    /// Attention output `[B, H, 1, Dv]` -> `[B, 1, hidden]`, ready for the residual add.
+    func postAttention(x: MLXArray, attention: MLXArray, gate: MLXArray) -> MLXArray {
+        let (batch, length) = (x.dim(0), x.dim(1))
+        var output = unembedOut(attention).transposed(0, 2, 1, 3)  // [B, L, H, Dv]
+        output = output * expandedDimensions(gate, axis: -1)
+        return dense(output.reshaped(batch, length, -1))
     }
 
     func callAsFunction(_ x: MLXArray, cache: KVCache?) -> MLXArray {
@@ -464,7 +511,7 @@ private func bailingV3SwiGLU(_ gate: MLXArray, _ up: MLXArray, limit: Float?) ->
         * MLX.clip(up, min: MLXArray(-limit).asType(up.dtype), max: MLXArray(limit).asType(up.dtype))
 }
 
-private final class BailingV3MLP: Module {
+final class BailingV3MLP: Module {
     let limit: Float?
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
@@ -483,7 +530,7 @@ private final class BailingV3MLP: Module {
     }
 }
 
-private final class BailingV3Gate: Module {
+final class BailingV3Gate: Module {
     let topK: Int
     let nGroup: Int
     let topkGroup: Int
@@ -524,7 +571,7 @@ private final class BailingV3Gate: Module {
     }
 }
 
-private final class BailingV3SwitchGLU: Module {
+final class BailingV3SwitchGLU: Module {
     let limit: Float?
     @ModuleInfo(key: "gate_proj") var gateProj: SwitchLinear
     @ModuleInfo(key: "up_proj") var upProj: SwitchLinear
@@ -559,7 +606,7 @@ private final class BailingV3SwitchGLU: Module {
     }
 }
 
-private final class BailingV3MoE: Module {
+final class BailingV3MoE: Module {
     @ModuleInfo(key: "gate") var gate: BailingV3Gate
     @ModuleInfo(key: "switch_mlp") var switchMLP: BailingV3SwitchGLU
     @ModuleInfo(key: "shared_experts") var sharedExperts: BailingV3MLP
@@ -587,7 +634,7 @@ private final class BailingV3MoE: Module {
 
 // MARK: - Decoder
 
-private final class BailingV3DecoderLayer: Module {
+final class BailingV3DecoderLayer: Module {
     let isLinear: Bool
     @ModuleInfo(key: "attention") var attention: Module
     @ModuleInfo(key: "mlp") var mlp: Module
@@ -618,39 +665,228 @@ private final class BailingV3DecoderLayer: Module {
             r = (attention as! BailingV3MLA)(normed, cache: cache)
         }
         let h = x + r
-        let n2 = postAttentionLayerNorm(h)
-        if let moe = mlp as? BailingV3MoE { return h + moe(n2) }
-        return h + (mlp as! BailingV3MLP)(n2)
+        return h + mlpForward(postAttentionLayerNorm(h))
+    }
+
+    // MARK: - Compiled decode bodies (static shapes; cache writes stay outside)
+
+    /// One KDA layer with its state passed in and out: `(hidden out, conv state, rec state)`.
+    func linearLayerBody(x: MLXArray, convState: MLXArray, recState: MLXArray) -> (
+        MLXArray, MLXArray, MLXArray
+    ) {
+        let (attention, newConvState, newRecState) = (attention as! BailingV3KDA).forward(
+            input: inputLayerNorm(x), convState: convState, recState: recState)
+        let hiddenStates = x + attention
+        return (
+            hiddenStates + mlpForward(postAttentionLayerNorm(hiddenStates)),
+            newConvState,
+            newRecState
+        )
+    }
+
+    /// MLA projections before RoPE and the KV write: `(queries, q_pe, k_pe, kv latent, gate)`.
+    func attentionPreBody(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray) {
+        (attention as! BailingV3MLA).projectPreRope(inputLayerNorm(x))
+    }
+
+    func attentionPostBody(x: MLXArray, attn: MLXArray, gate: MLXArray) -> MLXArray {
+        let projected = (attention as! BailingV3MLA).postAttention(x: x, attention: attn, gate: gate)
+        let hiddenStates = x + projected
+        return hiddenStates + mlpForward(postAttentionLayerNorm(hiddenStates))
+    }
+
+    private func mlpForward(_ x: MLXArray) -> MLXArray {
+        if let moe = mlp as? BailingV3MoE { return moe(x) }
+        return (mlp as! BailingV3MLP)(x)
     }
 }
 
 public final class BailingMoeV3Inner: Module {
     @ModuleInfo(key: "word_embeddings") var wordEmbeddings: Embedding
-    fileprivate let layers: [BailingV3DecoderLayer]
+    let layers: [BailingV3DecoderLayer]
     @ModuleInfo(key: "norm") var norm: RMSNorm
+
+    /// Single-token decode is split at every MLA layer (its KV cache grows each token and
+    /// cannot be written inside a compiled function); the KDA layers in between are compiled
+    /// with their state passed through the arguments. Same scheme as Qwen3Next.
+    private let decodeSegments: [CompiledDecodeSegment]
+    private let compiledSegments: CompiledDecodeSegmentCache
+    private let useCompiledDecode: Bool
+
+    /// Number of scheduled single-token compiled segments (traced lazily on first decode).
+    var compiledDecodeSegmentCount: Int { decodeSegments.count }
 
     init(_ args: BailingMoeV3Configuration) {
         _wordEmbeddings.wrappedValue = Embedding(embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
-        layers = (0..<args.hiddenLayers).map { BailingV3DecoderLayer(args, layer: $0) }
+        let layers = (0..<args.hiddenLayers).map { BailingV3DecoderLayer(args, layer: $0) }
+        self.layers = layers
         _norm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        let segments = CompiledDecodeSegment.schedule(linearLayers: layers.map(\.isLinear))
+        decodeSegments = segments
+        compiledSegments = CompiledDecodeSegmentCache(count: segments.count)
+        useCompiledDecode = ProcessInfo.processInfo.environment["NOVAMLX_BAILINGV3_EAGER"] == nil
         super.init()
     }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        forward(inputs, cache: cache, useCompiledDecode: useCompiledDecode)
+    }
+
+    /// Internal opt-out lets correctness tests compare both paths on the same weights.
+    func forward(_ inputs: MLXArray, cache: [KVCache]?, useCompiledDecode: Bool) -> MLXArray {
+        if useCompiledDecode, inputs.dim(1) == 1, let cache,
+           let output = decodeStep(inputs, cache)
+        {
+            return output
+        }
         var h = wordEmbeddings(inputs)
         for (i, layer) in layers.enumerated() {
             h = layer(h, cache: cache?[i])
         }
         return norm(h)
     }
+
+    // MARK: - Compiled decode segments
+
+    /// Flat arguments: `[hidden] (+ [attention, gate] after an MLA layer) + [conv, rec]*`.
+    /// Returns `[hidden] + [conv, rec]* (+ [queries, q_pe, k_pe, kv latent, gate] before one)`.
+    private func segmentBody(at index: Int, _ arguments: [MLXArray]) -> [MLXArray] {
+        let segment = decodeSegments[index]
+        var hiddenStates = arguments[0]
+
+        if let post = segment.attentionPostLayer {
+            hiddenStates = layers[post].attentionPostBody(
+                x: hiddenStates, attn: arguments[1], gate: arguments[2])
+        }
+
+        var states: [MLXArray] = []
+        for (stateIndex, layerIndex) in segment.linearLayers.enumerated() {
+            let inputIndex = segment.stateInputOffset + 2 * stateIndex
+            let (output, convState, recState) = layers[layerIndex].linearLayerBody(
+                x: hiddenStates,
+                convState: arguments[inputIndex],
+                recState: arguments[inputIndex + 1])
+            hiddenStates = output
+            states.append(convState)
+            states.append(recState)
+        }
+
+        if let pre = segment.attentionPreLayer {
+            let (queries, qPe, kPe, kvLatent, gate) = layers[pre].attentionPreBody(hiddenStates)
+            return [hiddenStates] + states + [queries, qPe, kPe, kvLatent, gate]
+        }
+
+        if index == decodeSegments.count - 1 {
+            hiddenStates = norm(hiddenStates)
+        }
+        return [hiddenStates] + states
+    }
+
+    /// One eligible single-token step through the compiled segments. Returns nil when a
+    /// mask or a cache implementation needs the general path.
+    private func decodeStep(_ inputs: MLXArray, _ cache: [KVCache]) -> MLXArray? {
+        let embedded = wordEmbeddings(inputs)
+        guard embedded.dtype == .float16 || embedded.dtype == .bfloat16 else { return nil }
+        guard cache.count == layers.count else { return nil }
+        if let firstLinear = layers.firstIndex(where: \.isLinear),
+           createSSMMask(h: inputs, cache: cache[firstLinear] as? MambaCache) != nil
+        {
+            return nil
+        }
+        for (index, layer) in layers.enumerated() {
+            if layer.isLinear, !(layer.attention is BailingV3KDA) {
+                bailingV3Log("compiled decode off: layer \(index) attention is \(type(of: layer.attention)), not BailingV3KDA")
+                return nil
+            }
+        }
+
+        var mambaCaches = [MambaCache?](repeating: nil, count: layers.count)
+        for (index, layer) in layers.enumerated() {
+            if layer.isLinear {
+                guard let mambaCache = cache[index] as? MambaCache,
+                      mambaCache[0] != nil, mambaCache[1] != nil
+                else { return nil }
+                mambaCaches[index] = mambaCache
+            } else {
+                guard layer.attention is BailingV3MLA else {
+                    bailingV3Log("compiled decode off: layer \(index) attention is \(type(of: layer.attention)), not BailingV3MLA")
+                    return nil
+                }
+                let kvCache = cache[index]
+                guard usesPlainAttentionCacheRoute(kvCache),
+                      case .none = createAttentionMask(h: inputs, cache: kvCache)
+                else { return nil }
+            }
+        }
+
+        var carry = embedded
+        var pendingAttention: [MLXArray] = []
+
+        for (segmentIndex, segment) in decodeSegments.enumerated() {
+            var arguments = [carry] + pendingAttention
+            for layerIndex in segment.linearLayers {
+                let mambaCache = mambaCaches[layerIndex]!
+                arguments.append(mambaCache[0]!)
+                arguments.append(mambaCache[1]!)
+            }
+
+            let outputs = compiledSegments.call(
+                at: segmentIndex, arguments: arguments
+            ) { [unowned self] arguments in
+                segmentBody(at: segmentIndex, arguments)
+            }
+
+            carry = outputs[0]
+            for (stateIndex, layerIndex) in segment.linearLayers.enumerated() {
+                let mambaCache = mambaCaches[layerIndex]!
+                mambaCache[0] = outputs[1 + 2 * stateIndex]
+                mambaCache[1] = outputs[2 + 2 * stateIndex]
+                mambaCache.advance(1)
+            }
+
+            pendingAttention = []
+            if let pre = segment.attentionPreLayer {
+                let o = segment.attentionOutputOffset
+                let attention = attentionCacheStep(
+                    layer: pre,
+                    queries: outputs[o],
+                    qPe: outputs[o + 1],
+                    kPe: outputs[o + 2],
+                    kvLatent: outputs[o + 3],
+                    cache: cache[pre])
+                pendingAttention = [attention, outputs[o + 4]]
+            }
+        }
+
+        return carry
+    }
+
+    /// RoPE, KV growth and SDPA are the dynamic boundary between two compiled segments.
+    private func attentionCacheStep(
+        layer: Int, queries: MLXArray, qPe: MLXArray, kPe: MLXArray, kvLatent: MLXArray,
+        cache: KVCache
+    ) -> MLXArray {
+        let attention = layers[layer].attention as! BailingV3MLA
+        let offset = cache.ropeOffset
+        let qRope = applyRotaryPosition(attention.rope, to: qPe, offset: offset)
+        let kRope = applyRotaryPosition(attention.rope, to: kPe, offset: offset)
+        let (keys, values) = cache.update(keys: kvLatent, values: kRope)
+        let peScores = matmul(qRope * attention.scale, values.swappedAxes(-1, -2))
+        return MLXFast.scaledDotProductAttention(
+            queries: queries, keys: keys, values: keys, scale: attention.scale, mask: peScores)
+    }
 }
 
 // MARK: - Top-level model
 
-public final class BailingMoeV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
+public final class BailingMoeV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel,
+    CompiledDecodeReporting
+{
     public let vocabularySize: Int
     public let kvHeads: [Int]
     let configuration: BailingMoeV3Configuration
+
+    public var compiledDecodeSegmentCount: Int { model.compiledDecodeSegmentCount }
 
     @ModuleInfo(key: "model") public var model: BailingMoeV3Inner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?

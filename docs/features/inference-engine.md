@@ -19,6 +19,7 @@
 | **流式输出** | OpenAI / Anthropic / Responses 使用 SSE；音频与图像使用原始字节流 |
 | **分阶段求值** | 分批 `eval`，避免数组很多的模型在 Metal 上 OOM。目录举例：超过 500 个数组的模型，如 Ling-2.6-flash（61 GB） |
 | **CompiledSampler** | 预编译采样图，用于热路径上的 token 选择 |
+| **编译版单 token 解码** | 混合线性注意力模型（Qwen3-Next / Qwen3.5、Ling-3.x）把 MLA 缓存写入之间的层编译成静态图，KDA 状态经参数进出。Ling-3.2-air 实测 57 → 65 tok/s（进程内、逐位一致）；`NOVAMLX_BAILINGV3_EAGER=1` / `NOVAMLX_QWEN35_EAGER=1` 关闭 |
 | **MLXEngine.perform** | 线程隔离的 `model()` + `eval()` + `sample()`，用于并发安全 |
 
 ## How to try
