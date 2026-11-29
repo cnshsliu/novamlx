@@ -25,6 +25,9 @@ public final class TurnStopProcessor: LogitProcessor, @unchecked Sendable {
     private let decode: ([Int]) -> String
     private let hallucinationPatterns: [String]
     private let hallucinationThreshold: Int
+    // Literal scan over the decoded window; see StopPatternScanner for why it is byte-level.
+    private let stopScanner: StopPatternScanner
+    private let hallucinationScanner: StopPatternScanner
 
     private var state: State = .active
     private var tokenBuffer: [Int] = []
@@ -43,6 +46,8 @@ public final class TurnStopProcessor: LogitProcessor, @unchecked Sendable {
         self.hallucinationPatterns = hallucinationPatterns
         self.hallucinationThreshold = hallucinationThreshold
         self.decode = decode
+        self.stopScanner = StopPatternScanner(patterns: stopPatterns)
+        self.hallucinationScanner = StopPatternScanner(patterns: hallucinationPatterns)
     }
 
     /// True once a stop pattern has been seen and the next sample must be EOS.
@@ -89,23 +94,20 @@ public final class TurnStopProcessor: LogitProcessor, @unchecked Sendable {
             decodedText = newDecoded
             decodedLength = newDecoded.count
 
-            // Check control token patterns
-            for pattern in stopPatterns {
-                if decodedText.contains(pattern) {
-                    state = .stopDetected
-                    return
-                }
+            // Check control token patterns (byte-level literal scan; 824 patterns for
+            // Ling-3.x cost ~8.5 ms per token through String.contains)
+            if stopScanner.containsMatch(in: decodedText) {
+                state = .stopDetected
+                return
             }
 
             // Check bare multi-turn hallucination patterns (after enough tokens
             // to avoid false positives on short outputs)
-            if tokenBuffer.count > hallucinationThreshold && !hallucinationPatterns.isEmpty {
-                for pattern in hallucinationPatterns {
-                    if decodedText.contains(pattern) {
-                        state = .stopDetected
-                        return
-                    }
-                }
+            if tokenBuffer.count > hallucinationThreshold, !hallucinationPatterns.isEmpty,
+               hallucinationScanner.containsMatch(in: decodedText)
+            {
+                state = .stopDetected
+                return
             }
         }
     }

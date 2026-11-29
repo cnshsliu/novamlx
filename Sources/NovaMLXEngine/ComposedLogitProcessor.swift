@@ -124,10 +124,41 @@ public final class ComposedLogitProcessor: LogitProcessor, @unchecked Sendable {
         return result
     }
 
+    // Opt-in per-slot didSample timing (NOVAMLX_TOKEN_PROFILE=1), logged every 64 tokens.
+    private static let profileEnabled = ProcessInfo.processInfo.environment["NOVAMLX_TOKEN_PROFILE"] == "1"
+    private var slotMs = [String: Double]()
+    private var slotCount = 0
+
     public func didSample(token: MLXArray) {
+        guard Self.profileEnabled else {
+            grammarProcessor?.didSample(token: token)
+            penaltyProcessor?.didSample(token: token)
+            turnStopProcessor?.didSample(token: token)
+            thinkingBudgetProcessor?.didSample(token: token)
+            return
+        }
+        var t = DispatchTime.now()
+        func lap(_ name: String) {
+            let n = DispatchTime.now()
+            slotMs[name, default: 0] += Double(n.uptimeNanoseconds - t.uptimeNanoseconds) / 1e6
+            t = n
+        }
         grammarProcessor?.didSample(token: token)
+        lap("grammar")
         penaltyProcessor?.didSample(token: token)
+        lap("penalty")
         turnStopProcessor?.didSample(token: token)
+        lap("turnStop(\(type(of: turnStopProcessor as Any)))")
         thinkingBudgetProcessor?.didSample(token: token)
+        lap("thinkingBudget")
+        slotCount += 1
+        if slotCount == 64 {
+            let parts = slotMs.sorted { $0.value > $1.value }
+                .map { String(format: "%@ %.2f ms", $0.key, $0.value / 64) }
+                .joined(separator: ", ")
+            FileHandle.standardError.write(Data("[DidSampleProfile] per token: \(parts)\n".utf8))
+            slotMs.removeAll()
+            slotCount = 0
+        }
     }
 }
