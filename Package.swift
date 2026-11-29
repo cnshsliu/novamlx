@@ -120,6 +120,7 @@ let package = Package(
                 "NovaMLXAudio",
                 "NovaMLXImage",
                 .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "Cmlx", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXRandom", package: "mlx-swift"),
                 .product(name: "MLXLLM", package: "mlx-swift-lm"),

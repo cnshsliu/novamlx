@@ -1,5 +1,6 @@
 import Foundation
 import CoreImage
+import Cmlx
 import MLX
 import MLXNN
 import MLXRandom
@@ -1515,6 +1516,47 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
         NovaMLXLog.info(
             "[Engine] GPU cache cleared after unloading \(identifier.displayName): active \(MLXMemoryGate.activeBytes() / 1_048_576)MB, cache \(Memory.cacheMemory / 1_048_576)MB"
         )
+        if CompiledDecodeSegmentCache.traceReleaseEnabled {
+            releaseTrace("after pool.remove")
+            // Ground truth for "did a compiled trace outlive its segment": drop
+            // every entry of MLX's compile cache and report what that frees.
+            MLXGPUExecutor.shared.sync { Self.diagnosticClearCompileCache() }
+            releaseTrace("after compile cache clear")
+            Task {
+                try? await Task.sleep(for: .seconds(3))
+                releaseTrace("3s after unload")
+            }
+        }
+    }
+
+    /// Unload memory attribution (`NOVAMLX_TRACE_RELEASE=1`): MLX active/cache,
+    /// the process footprint, and which compiled decode traces are still live.
+    private func releaseTrace(_ moment: String) {
+        NovaMLXLog.info(
+            "[ReleaseTrace] \(moment): active \(Memory.activeMemory / 1_048_576)MB, cache \(Memory.cacheMemory / 1_048_576)MB, peak \(Memory.peakMemory / 1_048_576)MB, footprint \(Self.processFootprintBytes() / 1_048_576)MB, live compiled segments: \(CompiledDecodeSegmentCache.liveSegmentDescription())"
+        )
+    }
+
+    /// Diagnostics only: erase every entry of MLX's process-global compile cache
+    /// (the compiled traces that pin the arrays they captured). Must run on the
+    /// MLX executor thread so it cannot interleave with a compiled call.
+    static func diagnosticClearCompileCache() {
+        var compileCache = mlx_compile_cache_new()
+        if mlx_detail_compile_cache(&compileCache) == 0 {
+            _ = mlx_detail_compile_clear_cache(compileCache)
+        }
+        mlx_compile_cache_free(compileCache)
+    }
+
+    private static func processFootprintBytes() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return kr == KERN_SUCCESS ? info.phys_footprint : 0
     }
 
     public func getContainer(for modelId: String) -> ModelContainer? {
