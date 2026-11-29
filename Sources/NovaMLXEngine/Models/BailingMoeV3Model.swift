@@ -716,6 +716,8 @@ public final class BailingMoeV3Inner: Module {
     /// Number of scheduled single-token compiled segments (traced lazily on first decode).
     var compiledDecodeSegmentCount: Int { decodeSegments.count }
 
+    func releaseCompiledDecode() { compiledSegments.release() }
+
     init(_ args: BailingMoeV3Configuration) {
         _wordEmbeddings.wrappedValue = Embedding(embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
         let layers = (0..<args.hiddenLayers).map { BailingV3DecoderLayer(args, layer: $0) }
@@ -887,6 +889,8 @@ public final class BailingMoeV3Model: Module, LLMModel, KVCacheDimensionProvider
     let configuration: BailingMoeV3Configuration
 
     public var compiledDecodeSegmentCount: Int { model.compiledDecodeSegmentCount }
+
+    public func releaseCompiledDecode() { model.releaseCompiledDecode() }
 
     @ModuleInfo(key: "model") public var model: BailingMoeV3Inner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?

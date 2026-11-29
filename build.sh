@@ -211,6 +211,10 @@ swift package resolve 2>/dev/null || true
 echo "→ Applying MLX Metal stream registration patch..."
 swift Scripts/patch-mlx-metal-stream.swift
 
+# Compiled traces keep the weights alive in MLX's compile cache; make the cache
+# process-global so a release on another thread (an unload) still erases them.
+swift Scripts/patch-mlx-compile-cache.swift
+
 # DFlash2 target taps. Upstream mlx-swift-lm has no DFlashTarget; the local
 # fork already verifies on the text model. Hooks are skipped when present.
 if [ -d mlx-swift-lm ]; then

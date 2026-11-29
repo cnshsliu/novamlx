@@ -14,6 +14,8 @@ public final class ModelContainer: @unchecked Sendable {
     public let identifier: ModelIdentifier
     public var config: ModelConfig
     public private(set) var mlxContainer: MLXLMCommon.ModelContainer?
+    /// Releases the loaded model's compiled decode traces on the MLX thread at unload.
+    nonisolated(unsafe) var compiledDecodeReleaser: (() -> Void)?
     public private(set) var tokenizer: Tokenizer?
     public private(set) var isLoaded: Bool
     /// In-graph MTP head is present (HyV4 / `MtpTarget` + `MtpDrafter`).
@@ -113,6 +115,14 @@ public final class ModelContainer: @unchecked Sendable {
     }
 
     public func unload() {
+        // Compiled decode traces keep the weights alive in MLX's thread-local compile
+        // cache until they are erased, and the erase only lands on the thread that
+        // compiled them — the MLX executor thread. Release there first.
+        let releaser = compiledDecodeReleaser
+        compiledDecodeReleaser = nil
+        if let releaser {
+            MLXGPUExecutor.shared.sync { releaser() }
+        }
         mlxContainer = nil
         tokenizer = nil
         isLoaded = false
@@ -1122,6 +1132,41 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
             "[Engine] decode path \(config.identifier.id): compiledSegments=\(decodeInfo.value.0) nativeMtpHead=\(decodeInfo.value.2) mtpBlock=\(decodeInfo.value.1) nativeMtpVerify=disabled"
         )
 
+        // Warm the weights and kernels so the first request does not pay for it.
+        // Safetensors weights are mmapped and only read when first evaluated: on
+        // Ling-3.2-air the first request paged 68 GB in from the SSD and compiled
+        // every kernel (35 s TTFT for a 2K prompt); warm requests take 3-5 s. One
+        // short prefill and one decode step touch every layer and trace the compiled
+        // decode segments. Skipped for VLMs (they need prepare(input:)), for
+        // tiered/streamed models (a warm-up would pull every shard in), and with
+        // NOVAMLX_SKIP_WARMUP=1.
+        if container.config.modelType != .vlm,
+           ProcessInfo.processInfo.environment["NOVAMLX_SKIP_WARMUP"] == nil,
+           TierHooks.linearHook == nil, TierHooks.switchLinearHook == nil,
+           TierHooks.linearSyncHook == nil, TierHooks.switchLinearSyncHook == nil
+        {
+            let warmupStart = Date()
+            // Runs on the MLX executor thread: the compiled decode segments trace
+            // there during generation, and MLX's compile cache is thread-local, so
+            // tracing them here on the same thread keeps a later release() effective.
+            await mlxContainer.perform { (context: ModelContext) in
+                do {
+                    let model = context.model
+                    container.compiledDecodeReleaser = { (model as? any CompiledDecodeReporting)?.releaseCompiledDecode() }
+                    let cache = try model.newCache(parameters: nil)
+                    MLXGPUExecutor.shared.sync {
+                        eval(model(MLXArray([Int32(1), Int32(2), Int32(3), Int32(4)]).reshaped(1, 4), cache: cache))
+                        eval(model(MLXArray([Int32(5)]).reshaped(1, 1), cache: cache))
+                    }
+                    NovaMLXLog.info(
+                        "[Engine] warm-up for \(config.identifier.id): weights paged in and kernels compiled in \(String(format: "%.1f", Date().timeIntervalSince(warmupStart)))s"
+                    )
+                } catch {
+                    NovaMLXLog.warning("[Engine] warm-up skipped for \(config.identifier.id): \(error.localizedDescription)")
+                }
+            }
+        }
+
         let model = await mlxContainer.perform { (context: ModelContext) in
             SendableBox(context.model)
         }
@@ -1467,7 +1512,9 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
         _ = pool.remove(identifier.id)
         metricsStore.recordModelUnload()
         MLXMemoryGate.clearCache()
-        NovaMLXLog.info("[Engine] GPU cache cleared after unloading \(identifier.displayName)")
+        NovaMLXLog.info(
+            "[Engine] GPU cache cleared after unloading \(identifier.displayName): active \(MLXMemoryGate.activeBytes() / 1_048_576)MB, cache \(Memory.cacheMemory / 1_048_576)MB"
+        )
     }
 
     public func getContainer(for modelId: String) -> ModelContainer? {
