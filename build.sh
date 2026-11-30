@@ -215,6 +215,12 @@ swift Scripts/patch-mlx-metal-stream.swift
 # process-global so a release on another thread (an unload) still erases them.
 swift Scripts/patch-mlx-compile-cache.swift
 
+# Erasing a compiled trace must also detach its arrays: the trace's own Compiled
+# primitives (and Metal command-buffer bookkeeping) can outlive the entry and
+# kept a whole model segment's weights resident after an unload.
+echo "→ Applying MLX compile-erase detach patch..."
+swift Scripts/patch-mlx-compile-erase-detach.swift
+
 # DFlash2 target taps. Upstream mlx-swift-lm has no DFlashTarget; the local
 # fork already verifies on the text model. Hooks are skipped when present.
 if [ -d mlx-swift-lm ]; then

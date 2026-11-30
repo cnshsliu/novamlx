@@ -7,28 +7,22 @@ import MLXNN
 
 /// Manual diagnostic: what does a compiled-decode cycle of Ling 3.x leave behind?
 ///
-/// Findings (2026-11-29/30, see `[ReleaseTrace]` in MLXEngine.unloadModel):
-/// - Eager decode never leaves anything behind.
-/// - A bare `compile` closure that captures a weight — single, chained, called
-///   repeatedly — never leaves anything behind either.
-/// - The full `decodeStep` does, intermittently: 0–5 units of ~0.8 MB per cycle
-///   with this fixture (on the real model ~10 GB per load/unload cycle from the
-///   second load on). The units are not any one compiled segment: every
-///   `CompiledDecodeSegmentCache` segment is erased (registry empty), clearing
-///   MLX's whole compile cache frees nothing, no model object survives (`heap`),
-///   and a dummy eval on the MLX thread frees nothing.
-/// - `heap` on a leaking process: ~2000 lazy ArrayDesc, ~300 Data (the
-///   weights), ~136 Compiled, 95 fast::RMSNorm and 10 fast::CustomKernel
-///   primitives alive with no Swift MLXArray/container/cache holding them;
-///   `leaks --trace` roots them in thread stacks and Metal driver blocks.
-/// - Ruled out by experiment: compile cache, encoder temporaries, the
-///   command-buffer completion handler's captures (patched to clear them: no
-///   change), autorelease pools, async frame retention, unevaluated split
-///   siblings (splitDropProbe), cross-thread streams, release vs drop order.
-/// - On Ling-3.2-air the residue is an exact multiple of 9936 MiB = one
-///   6-layer MoE segment's weights minus the router gate and shared experts;
-///   segments 1-6 each leak at most once (max 6 units = 59.7 GB observed),
-///   the dense-layer segment 0 never.
+/// Root cause (2026-11-30): a compiled function's *trace* outlived its
+/// compile-cache entry. The tracer arrays of the trace are referenced by the
+/// fused `Compiled` primitives the trace itself created (inputs_, outputs_,
+/// tape_) and the compiled outputs reference those primitives back, so erasing
+/// the entry (CompiledFunction.deinit at unload) freed nothing of the graph,
+/// and through it a whole segment's weights stayed resident: 9936 MiB per
+/// compiled segment on Ling-3.2-air, up to 6 segments, with the compile cache
+/// empty and no Swift holder. `Scripts/patch-mlx-compile-erase-detach.swift`
+/// detaches every array of an entry when it is erased; after it this suite
+/// shows no growth (was 0.8-3.9 MB per cycle on this fixture, 10-60 GB per
+/// load cycle on the server) and greedy output is byte-identical to eager.
+///
+/// Ruled out on the way: compile cache contents, encoder temporaries (all
+/// released by their completion handlers), completion-handler captures, MLX's
+/// per-array eval handlers, autorelease pools, async frame retention,
+/// unevaluated split siblings, cross-thread streams, release vs drop order.
 ///
 /// `BAILING_V3_FIXTURE=/tmp/ling32/fixture swift test --filter BailingMoeV3LeakFixtureTests`
 @Suite("Ling 3.x fixture leak cycles", .serialized)
@@ -149,9 +143,9 @@ struct BailingMoeV3LeakFixtureTests {
         }
         if ProcessInfo.processInfo.environment["NOVA_TEST_PAUSE"] != nil {
             try? "\(getpid())".write(toFile: "/tmp/ling32/pause.pid", atomically: true, encoding: .utf8)
-            print("UNIT pausing 240s for heap inspection, pid \(getpid())")
+            print("UNIT pausing 900s for heap inspection, pid \(getpid())")
             fflush(stdout)
-            try? await Task.sleep(nanoseconds: 240_000_000_000)
+            try? await Task.sleep(nanoseconds: 900_000_000_000)
         }
     }
 
