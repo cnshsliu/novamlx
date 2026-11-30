@@ -298,6 +298,9 @@ final class BailingV3KDA: Module {
     ) {
         let (batch, length) = (input.dim(0), input.dim(1))
         let p = projectionSize
+        if let fused = fusedPrefill(input: input, length: length, batch: batch, convState: convState, recState: recState) {
+            return fused
+        }
         let (q0, qNext) = causalConv(qConv, qProj(input), history: convState.map { $0[0..., 0..., 0..<p] })
         let (k0, kNext) = causalConv(kConv, kProj(input), history: convState.map { $0[0..., 0..., p..<(2 * p)] })
         let (v0, vNext) = causalConv(vConv, vProj(input), history: convState.map { $0[0..., 0..., (2 * p)..<(3 * p)] })
@@ -320,6 +323,43 @@ final class BailingV3KDA: Module {
             concatenated([qNext, kNext, vNext], axis: -1),
             state
         )
+    }
+
+    /// Prefill (more than one token) through the ported oMLX kernels: one fused
+    /// dispatch each for conv+SiLU+L2 and for the norm-gate epilogue, and the
+    /// recurrence with the gate computed while staging (BailingV3KDAKernels).
+    /// 128-wide heads, batch 1, half precision, 4-tap conv; nil keeps the stock path.
+    private func fusedPrefill(
+        input: MLXArray, length: Int, batch: Int, convState: MLXArray?, recState: MLXArray?
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard length > 1, BailingV3KDAKernels.recurrence != .stock,
+              !BailingV3KDAKernels.fusedDisabledForTesting,
+              ProcessInfo.processInfo.environment["NOVAMLX_BAILINGV3_KDA_FUSED"] != "0",
+              headDim == 128, convKernel == 4, batch == 1,
+              input.dtype == .bfloat16 || input.dtype == .float16
+        else { return nil }
+        let shape = [batch, length, numHeads, headDim]
+        let mixed = concatenated([qProj(input), kProj(input), vProj(input)], axis: -1)
+        let c = 3 * projectionSize
+        let convWeights = concatenated([qConv.weight, kConv.weight, vConv.weight], axis: 0)
+            .reshaped([c, convKernel])
+        let convHistory = convState ?? MLXArray.zeros([batch, convKernel - 1, c], dtype: input.dtype)
+        let (q, k, v, nextConv) = BailingV3KDAKernels.prework(
+            mixed: mixed, convState: convHistory, convWeights: convWeights,
+            qScale: pow(Float(headDim), -0.5), length: length, heads: numHeads, dim: headDim)
+        guard
+            let (y, state) = BailingV3KDAKernels.recurrence(
+                q: q, k: k, v: v,
+                a: fProj(input).reshaped(shape),
+                beta: sigmoid(bProj(input)),
+                aLog: aLog, dtBias: dtBias, lowerBound: lowerBound,
+                state: recState ?? MLXArray.zeros([batch, numHeads, headDim, headDim], dtype: .float32),
+                config: BailingV3KDAKernels.recurrence)
+        else { return nil }
+        let gated = BailingV3KDAKernels.normGate(
+            y: y, gate: gProj(input).reshaped(shape), normWeight: oNorm.weight, eps: oNorm.eps,
+            heads: numHeads, dim: headDim)
+        return (oProj(gated), nextConv, state)
     }
 
     func callAsFunction(_ x: MLXArray, cache: MambaCache?) -> MLXArray {
