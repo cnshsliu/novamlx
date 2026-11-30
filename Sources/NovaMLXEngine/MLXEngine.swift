@@ -1148,16 +1148,40 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
         {
             let warmupStart = Date()
             // Runs on the MLX executor thread: the compiled decode segments trace
-            // there during generation, and MLX's compile cache is thread-local, so
-            // tracing them here on the same thread keeps a later release() effective.
+            // there during generation, so tracing them here on the same thread keeps
+            // them on the thread generation uses (the compile cache itself is
+            // process-global, see Scripts/patch-mlx-compile-cache.swift).
             await mlxContainer.perform { (context: ModelContext) in
                 do {
                     let model = context.model
                     container.compiledDecodeReleaser = { (model as? any CompiledDecodeReporting)?.releaseCompiledDecode() }
-                    let cache = try model.newCache(parameters: nil)
+                    var cache: [KVCache]? = try model.newCache(parameters: nil)
+                    let traceWarmup = CompiledDecodeSegmentCache.traceReleaseEnabled
+                    // NOVAMLX_TRACE_RELEASE=1: the warm-up must not leave its own arrays
+                    // behind — active memory has to return to the pre-warm-up value once
+                    // its cache and logits are gone (measured on the MLX thread).
+                    var warmupBefore = 0
+                    var warmupAfterPrefill = 0
+                    var warmupAfterDecode = 0
                     MLXGPUExecutor.shared.sync {
-                        eval(model(MLXArray([Int32(1), Int32(2), Int32(3), Int32(4)]).reshaped(1, 4), cache: cache))
-                        eval(model(MLXArray([Int32(5)]).reshaped(1, 1), cache: cache))
+                        warmupBefore = traceWarmup ? Memory.activeMemory : 0
+                        var out = model(
+                            MLXArray([Int32(1), Int32(2), Int32(3), Int32(4)]).reshaped(1, 4), cache: cache)
+                        eval(out)
+                        warmupAfterPrefill = traceWarmup ? Memory.activeMemory : 0
+                        out = model(MLXArray([Int32(5)]).reshaped(1, 1), cache: cache)
+                        eval(out)
+                        warmupAfterDecode = traceWarmup ? Memory.activeMemory : 0
+                        out = MLXArray()
+                    }
+                    cache = nil
+                    if traceWarmup {
+                        MLXGPUExecutor.shared.sync {
+                            let afterDrop = Memory.activeMemory
+                            NovaMLXLog.info(
+                                "[ReleaseTrace] warm-up \(config.identifier.id): active before \(warmupBefore / 1_048_576)MB → after prefill \(warmupAfterPrefill / 1_048_576)MB → after decode \(warmupAfterDecode / 1_048_576)MB → cache and logits dropped \(afterDrop / 1_048_576)MB (Δ vs before \((afterDrop - warmupBefore) / 1_048_576)MB)"
+                            )
+                        }
                     }
                     NovaMLXLog.info(
                         "[Engine] warm-up for \(config.identifier.id): weights paged in and kernels compiled in \(String(format: "%.1f", Date().timeIntervalSince(warmupStart)))s"
