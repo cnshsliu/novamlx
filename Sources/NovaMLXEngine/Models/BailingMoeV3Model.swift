@@ -46,6 +46,8 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
     var tieWordEmbeddings: Bool
     var expertSwigluLimits: [Float]
     var sharedSwigluLimits: [Float]
+    /// NextN (MTP) layers appended after the trunk: `model.layers.<hiddenLayers>.*`.
+    var numNextnPredictLayers: Int
 
     enum CodingKeys: String, CodingKey {
         case hiddenSize = "hidden_size"
@@ -78,6 +80,7 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
         case tieWordEmbeddings = "tie_word_embeddings"
         case expertSwigluLimits = "expert_swiglu_limit_list"
         case sharedSwigluLimits = "share_expert_swiglu_limit_list"
+        case numNextnPredictLayers = "num_nextn_predict_layers"
     }
 
     public init(from decoder: Decoder) throws {
@@ -114,6 +117,7 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
         tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
         expertSwigluLimits = try c.decodeIfPresent([Float].self, forKey: .expertSwigluLimits) ?? []
         sharedSwigluLimits = try c.decodeIfPresent([Float].self, forKey: .sharedSwigluLimits) ?? []
+        numNextnPredictLayers = try int(.numNextnPredictLayers, 0)
     }
 
     func isLinear(_ layer: Int) -> Bool {
@@ -919,10 +923,53 @@ public final class BailingMoeV3Inner: Module {
     }
 }
 
+// MARK: - NextN (MTP) head
+
+/// Ling's multi-token-prediction layer (`model.layers.<hiddenLayers>.*`, DeepSeek-V3
+/// style): given the trunk's final-normed hidden at position t and the embedding of
+/// token t+1, it predicts token t+2.
+///
+///     x = eh_proj(concat([enorm(embed(t+1)), hnorm(h_t)]))
+///     out = final_layernorm(decoder_layer(x))      // one MLA + MoE layer, own KV cache
+///     logits = lm_head(out)
+///
+/// The order inside the concat follows the official weights and oMLX's bailing_hybrid
+/// port (embed first). The layer index is `hiddenLayers`, which `isLinear` maps to an
+/// MLA layer, so the head's cache is a single `KVCacheSimple`.
+public final class BailingV3MTPHead: Module {
+    @ModuleInfo(key: "enorm") var eNorm: RMSNorm
+    @ModuleInfo(key: "hnorm") var hNorm: RMSNorm
+    @ModuleInfo(key: "eh_proj") var ehProj: Linear
+    @ModuleInfo(key: "layer") var layer: BailingV3DecoderLayer
+    @ModuleInfo(key: "final_layernorm") var finalNorm: RMSNorm
+
+    public init(_ args: BailingMoeV3Configuration) {
+        let d = args.hiddenSize
+        _eNorm.wrappedValue = RMSNorm(dimensions: d, eps: args.rmsNormEps)
+        _hNorm.wrappedValue = RMSNorm(dimensions: d, eps: args.rmsNormEps)
+        _ehProj.wrappedValue = Linear(2 * d, d, bias: false)
+        _layer.wrappedValue = BailingV3DecoderLayer(args, layer: args.hiddenLayers)
+        _finalNorm.wrappedValue = RMSNorm(dimensions: d, eps: args.rmsNormEps)
+        super.init()
+    }
+
+    /// `hidden`: the trunk's final-normed hidden `[B, S, D]`; `tokenEmbed`: embeddings of
+    /// the next tokens `[B, S, D]`; `cache`: the head's own KV cache. Returns the head's
+    /// final-normed output `[B, S, D]`, ready for the shared lm_head.
+    public func callAsFunction(hidden: MLXArray, tokenEmbed: MLXArray, cache: KVCache?) -> MLXArray {
+        let x = ehProj(concatenated([eNorm(tokenEmbed), hNorm(hidden)], axis: -1))
+        return finalNorm(layer(x, cache: cache))
+    }
+
+    public func newCache(parameters: GenerateParameters?) -> [KVCache] {
+        [KVCacheSimple()]
+    }
+}
+
 // MARK: - Top-level model
 
 public final class BailingMoeV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel,
-    CompiledDecodeReporting
+    CompiledDecodeReporting, MtpTarget, MtpDrafter
 {
     public let vocabularySize: Int
     public let kvHeads: [Int]
@@ -934,6 +981,10 @@ public final class BailingMoeV3Model: Module, LLMModel, KVCacheDimensionProvider
 
     @ModuleInfo(key: "model") public var model: BailingMoeV3Inner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
+    /// NextN (MTP) head, present when the pack ships `model.layers.<hiddenLayers>.*`
+    /// and the config declares `num_nextn_predict_layers`. Loaded with the model;
+    /// evaluated only by the native MTP path.
+    @ModuleInfo(key: "mtp") public var mtp: BailingV3MTPHead?
 
     public var loraLayers: [Module] { model.layers }
 
@@ -945,7 +996,17 @@ public final class BailingMoeV3Model: Module, LLMModel, KVCacheDimensionProvider
         if !args.tieWordEmbeddings {
             _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabularySize, bias: false)
         }
+        if args.numNextnPredictLayers > 0 {
+            _mtp.wrappedValue = BailingV3MTPHead(args)
+        }
         super.init()
+    }
+
+    /// Normed trunk hidden `[B, S, D]` (the MTP head's input) and logits `[B, S, V]`.
+    public func hiddenAndLogits(_ tokens: MLXArray, cache: [KVCache]?) -> (hidden: MLXArray, logits: MLXArray) {
+        let h = model(tokens, cache: cache)
+        if let lmHead { return (h, lmHead(h)) }
+        return (h, model.wordEmbeddings.asLinear(h))
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
@@ -958,15 +1019,77 @@ public final class BailingMoeV3Model: Module, LLMModel, KVCacheDimensionProvider
         model.layers.map { $0.isLinear ? MambaCache() : KVCacheSimple() }
     }
 
+    // MARK: - Native MTP (NextN head in the pack)
+
+    public var nativeMtpAvailable: Bool { mtp != nil }
+
+    /// Draft tokens per verify round plus the bonus token; 0 disables the head.
+    /// `NOVAMLX_BAILINGV3_MTP_DEPTH` overrides the draft depth (default 1).
+    public var mtpBlockSize: Int {
+        guard mtp != nil else { return 0 }
+        return max(1, Self.mtpDepth) + 1
+    }
+
+    nonisolated(unsafe) public static var mtpDepthOverrideForTesting: Int?
+
+    public static var mtpDepth: Int {
+        if let d = mtpDepthOverrideForTesting, d >= 1 { return min(d, 8) }
+        if let v = ProcessInfo.processInfo.environment["NOVAMLX_BAILINGV3_MTP_DEPTH"], let d = Int(v), d >= 1 {
+            return min(d, 8)
+        }
+        return 1
+    }
+
+    public func mtpEmbed(_ tokens: MLXArray) -> MLXArray {
+        model.wordEmbeddings(tokens)
+    }
+
+    public func mtpLmHead(_ hidden: MLXArray) -> MLXArray {
+        if let lmHead { return lmHead(hidden) }
+        return model.wordEmbeddings.asLinear(hidden)
+    }
+
+    public func mtpHiddenAndLogits(_ tokens: MLXArray, cache: [KVCache]?) -> (
+        hidden: MLXArray, logits: MLXArray
+    ) {
+        hiddenAndLogits(tokens, cache: cache)
+    }
+
+    public func bindMtp(
+        embed: @escaping (MLXArray) -> MLXArray,
+        lmHead: @escaping (MLXArray) -> MLXArray
+    ) {}
+
+    /// `hidden` is the trunk's final-normed hidden (or the head's own output when
+    /// chaining drafts), `tokenEmbed` the embedding of the next token.
+    public func mtpForward(tokenEmbed: MLXArray, hidden: MLXArray, cache: [KVCache]?) -> MLXArray {
+        guard let mtp else { preconditionFailure("Ling NextN head weights missing") }
+        return mtp(hidden: hidden, tokenEmbed: tokenEmbed, cache: cache?.first)
+    }
+
+    public func mtpNewCache(parameters: GenerateParameters?) -> [KVCache] {
+        mtp?.newCache(parameters: parameters) ?? []
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         let cfg = configuration
         var out = [String: MLXArray]()
         out.reserveCapacity(weights.count)
+        let nextnPrefix = "model.layers.\(cfg.hiddenLayers)."
+        let nextnHeadKeys: Set<String> = ["enorm", "hnorm", "eh_proj", "final_layernorm"]
         for (key, value) in weights {
             if key.hasPrefix("model.layers."),
                let idx = Int(key.dropFirst("model.layers.".count).prefix { $0.isNumber }),
-               idx >= cfg.hiddenLayers {
-                continue  // MTP / NextN head
+               idx >= cfg.hiddenLayers
+            {
+                // The NextN (MTP) head lives at layer `hiddenLayers`; layers beyond
+                // that (deeper MTP) are not loaded.
+                guard idx == cfg.hiddenLayers, mtp != nil, key.hasPrefix(nextnPrefix) else { continue }
+                let rest = String(key.dropFirst(nextnPrefix.count))
+                let headKey = nextnHeadKeys.contains(rest.split(separator: ".").first.map(String.init) ?? "")
+                    ? rest : "layer." + rest
+                out["mtp." + headKey] = value
+                continue
             }
             if key.hasPrefix("mtp.") || key.contains("rotary_emb.inv_freq") { continue }
             out[key] = value

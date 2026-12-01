@@ -2265,6 +2265,30 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                 break
             }
         }
+        // Ling 3.x native MTP (opt-in, NOVAMLX_BAILINGV3_MTP=1): the pack's NextN head
+        // drafts, the trunk verifies a block per round (BailingV3MtpTokenIterator).
+        // Greedy only; a cache that already holds a prefix hit is left to the plain
+        // iterator. Opt-in because the eager block verify costs ~2.2 decode steps per
+        // round while depth 1 yields ~1.8 tokens (measured slower than plain decode).
+        if let ling = model as? BailingMoeV3Model, ling.nativeMtpAvailable, !grammar,
+           parameters.temperature == 0, request.useNativeMtp != false,
+           ProcessInfo.processInfo.environment["NOVAMLX_BAILINGV3_MTP"] == "1",
+           cache == nil || cache!.allSatisfy({ $0.offset == 0 })
+        {
+            do {
+                let iterator = try BailingV3MtpTokenIterator(
+                    input: input, model: ling, cache: cache, processor: processor,
+                    parameters: parameters, maxTokens: maxTokens)
+                NovaMLXLog.info(
+                    "[MTP:\(request.id.uuidString.prefix(8))] Ling native MTP: draft depth \(max(1, ling.mtpBlockSize - 1)) + bonus, greedy verify"
+                )
+                return iterator
+            } catch {
+                NovaMLXLog.warning(
+                    "[MTP:\(request.id.uuidString.prefix(8))] native MTP unavailable (\(error)); plain decode"
+                )
+            }
+        }
         return try TokenIterator(
             input: input, model: model, cache: cache,
             processor: processor, sampler: sampler, maxTokens: maxTokens)
@@ -3456,7 +3480,9 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                 // mirror fix.
                 let processorBox = ProcessorBox(processor)
                 let mtpBlock = (model.value as? any MtpDrafter)?.mtpBlockSize ?? 0
-                if mtpBlock >= 2 && model.value is any MtpTarget {
+                // Ling's head has a real verifying iterator (openDecodeIterator); the
+                // stub warning is for native heads without one.
+                if mtpBlock >= 2, model.value is any MtpTarget, !(model.value is BailingMoeV3Model) {
                     if request.useNativeMtp == false {
                         NovaMLXLog.info("[GENERATE:\(reqTag)] native MTP disabled by setting/request")
                     } else if MtpVerifyRouting.route(
@@ -3600,7 +3626,7 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                         draftIsQwenMtpConfig: false,
                         temperature: parameters.temperature,
                         nativeHeadMatched: request.useNativeMtp != false
-                            && model.value is any MtpTarget
+                            && model.value is any MtpTarget && !(model.value is BailingMoeV3Model)
                             && ((model.value as? any MtpDrafter)?.mtpBlockSize ?? 0) >= 2
                     ) == .nativeStubDisabled {
                         logNativeMtpStubDisabled(tag: "GENERATE:\(String(request.id.uuidString.prefix(8)))")
@@ -4380,7 +4406,7 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                                 draftIsQwenMtpConfig: false,
                                 temperature: parameters.temperature,
                                 nativeHeadMatched: request.useNativeMtp != false
-                                    && model.value is any MtpTarget
+                                    && model.value is any MtpTarget && !(model.value is BailingMoeV3Model)
                                     && ((model.value as? any MtpDrafter)?.mtpBlockSize ?? 0) >= 2
                             ) == .nativeStubDisabled {
                                 logNativeMtpStubDisabled(tag: "STREAM:\(String(request.id.uuidString.prefix(8)))")
