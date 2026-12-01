@@ -101,8 +101,16 @@ public final class WeightTierManager: @unchecked Sendable {
     /// cold experts evicted when budget exceeded. Keyed by (layer, expert).
     /// Value = the per-expert weight tensors loaded from per-expert safetensors.
     private var perExpertCache: [ExpertID: [String: MLXArray]] = [:]
-    /// LRU ordering for perExpertCache (oldest first).
-    private var perExpertLRU: [ExpertID] = []
+    /// Bytes held per cache entry and in total, maintained on insert/remove so
+    /// the budget check is O(1) instead of a walk over every array.
+    private var perExpertBytes: [ExpertID: Int] = [:]
+    private var perExpertCacheBytes: Int = 0
+    /// Logical access clock: each touch stores a monotonically increasing tick.
+    /// Eviction orders entries by it only when the cache is over budget.
+    private var perExpertTick: UInt64 = 0
+    private var perExpertLastUse: [ExpertID: UInt64] = [:]
+    private var expertHitsTotal: UInt64 = 0
+    private var expertMissesTotal: UInt64 = 0
 
     /// Convention: shards live in `modelDir/tie-shards/` so MLX's eager
     /// loadWeights skips them (Phase 4 SSD streaming). The manifest references
@@ -193,7 +201,9 @@ public final class WeightTierManager: @unchecked Sendable {
         layerTensorCache.removeAll()
         layerCacheOrder.removeAll()
         perExpertCache.removeAll()
-        perExpertLRU.removeAll()
+        perExpertBytes.removeAll()
+        perExpertCacheBytes = 0
+        perExpertLastUse.removeAll()
         lastPrefetchLayer = -1
         lastPrefetchExperts = []
         hotLayers.removeAll()
@@ -250,6 +260,12 @@ public final class WeightTierManager: @unchecked Sendable {
     public var ssdReadOps: UInt64 {
         lock.lock(); defer { lock.unlock() }
         return ssdReadOpsTotal
+    }
+
+    /// Cumulative bytes read from shard files.
+    public var ssdBytesRead: Int64 {
+        lock.lock(); defer { lock.unlock() }
+        return ssdBytesReadTotal
     }
 
     /// Highest layer index present in the manifest, or -1 if unbound.
@@ -362,16 +378,21 @@ public final class WeightTierManager: @unchecked Sendable {
             lock.unlock()
             throw TierError.notBound
         }
+        // Touches are O(1): a tick store per hit. (An earlier version reordered an
+        // LRU array with removeAll on every hit, which is O(cache) under the lock
+        // and had the main thread queue behind prefetch tasks doing the same.)
         for e in expertIDs {
             let id = ExpertID(layer: layer, expert: e)
             if let cached = perExpertCache[id] {
-                perExpertLRU.removeAll { $0 == id }
-                perExpertLRU.append(id)
+                perExpertTick &+= 1
+                perExpertLastUse[id] = perExpertTick
                 result[e] = cached
             } else {
                 misses.append(e)
             }
         }
+        expertHitsTotal &+= UInt64(result.count)
+        expertMissesTotal &+= UInt64(misses.count)
         lock.unlock()
 
         if !misses.isEmpty {
@@ -380,9 +401,14 @@ public final class WeightTierManager: @unchecked Sendable {
             for e in misses {
                 guard let tensors = loaded[e] else { continue }
                 let id = ExpertID(layer: layer, expert: e)
+                var bytes = 0
+                for arr in tensors.values { bytes &+= arr.size * arr.dtype.size }
+                if let old = perExpertBytes[id] { perExpertCacheBytes -= old }
                 perExpertCache[id] = tensors
-                perExpertLRU.removeAll { $0 == id }
-                perExpertLRU.append(id)
+                perExpertBytes[id] = bytes
+                perExpertCacheBytes += bytes
+                perExpertTick &+= 1
+                perExpertLastUse[id] = perExpertTick
                 result[e] = tensors
             }
             evictIfNeeded()
@@ -391,6 +417,17 @@ public final class WeightTierManager: @unchecked Sendable {
             NovaMLXLog.debug("[TIE-PE] layer \(layer): \(loaded.count)/\(expertIDs.count) experts from SSD, cache=\(cacheCount)")
         }
         return result
+    }
+
+    /// Cache hits / misses served by `loadActivatedExperts` since bind.
+    public var expertCacheHits: UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return expertHitsTotal
+    }
+
+    public var expertCacheMisses: UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return expertMissesTotal
     }
 
     /// Parallel SSD reads for a miss set. `MLX.loadArrays` is the bottleneck
@@ -452,35 +489,27 @@ public final class WeightTierManager: @unchecked Sendable {
         }
     }
 
-    /// Evict oldest per-expert entries when cache exceeds the Tier 1 budget.
-    /// Prefers evicting layers that are not the current / next working set.
-    /// Caller must hold `lock`.
+    /// Evict least-recently-used per-expert entries when the cache exceeds the
+    /// Tier 1 budget. O(1) while under budget; the ordering pass runs only when
+    /// it is not. Prefers evicting layers that are not the current / next
+    /// working set. Caller must hold `lock`.
     private func evictIfNeeded() {
         let maxBytes = max(tier1BudgetBytes, 512 * 1024 * 1024)
-        var currentBytes: Int64 = 0
-        for tensors in perExpertCache.values {
-            for arr in tensors.values {
-                currentBytes &+= Int64(arr.size * arr.dtype.size)
-            }
-        }
+        guard perExpertCacheBytes > maxBytes else { return }
+        let ordered = perExpertLastUse.sorted { $0.value < $1.value }.map(\.key)
         func evict(fromColdOnly: Bool) {
-            var i = 0
-            while currentBytes > maxBytes && i < perExpertLRU.count {
-                let oldest = perExpertLRU[i]
-                if fromColdOnly && hotLayers.contains(oldest.layer) {
-                    i += 1
-                    continue
-                }
-                perExpertLRU.remove(at: i)
-                if let tensors = perExpertCache.removeValue(forKey: oldest) {
-                    for arr in tensors.values {
-                        currentBytes &-= Int64(arr.size * arr.dtype.size)
-                    }
+            for id in ordered {
+                guard perExpertCacheBytes > maxBytes else { return }
+                if fromColdOnly && hotLayers.contains(id.layer) { continue }
+                if let tensors = perExpertCache.removeValue(forKey: id) {
+                    perExpertCacheBytes -= perExpertBytes.removeValue(forKey: id) ?? 0
+                    perExpertLastUse.removeValue(forKey: id)
+                    withExtendedLifetime(tensors) {}
                 }
             }
         }
         evict(fromColdOnly: true)
-        if currentBytes > maxBytes {
+        if perExpertCacheBytes > maxBytes {
             evict(fromColdOnly: false)
         }
     }

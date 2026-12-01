@@ -1,4 +1,5 @@
 import Foundation
+import NovaMLXUtils
 import MLX
 import MLXNN
 import MLXLMCommon
@@ -648,6 +649,43 @@ final class BailingV3SwitchGLU: Module {
         let squeezed = MLX.squeezed(out, axis: -2)
         return (squeezed * weights.asType(squeezed.dtype)[.ellipsis, .newAxis]).sum(axis: -2)
     }
+
+    /// TIE-aware decode: the same decode-sized (unsorted) gather as above, with
+    /// the routed experts' weights passed in explicitly instead of read from the
+    /// projections. Meant to run inside a compiled function whose arguments
+    /// carry `experts`, so the trace replays with fresh stacks every token.
+    func applyWithWeights(
+        _ x: MLXArray, indices: MLXArray, weights: MLXArray, experts: TierExpertWeights
+    ) -> MLXArray {
+        precondition(indices.size < 64, "applyWithWeights is the decode (unsorted) path")
+        let xExp = MLX.expandedDimensions(x, axes: [-2, -3])
+        let local = experts.localIndices
+        let gate = bailingV3TierGather(
+            xExp, gateProj, experts.gateWeight, experts.gateScales, experts.gateBiases, local)
+        let up = bailingV3TierGather(
+            xExp, upProj, experts.upWeight, experts.upScales, experts.upBiases, local)
+        let out = bailingV3TierGather(
+            bailingV3SwiGLU(gate, up, limit: limit), downProj,
+            experts.downWeight, experts.downScales, experts.downBiases, local)
+        let squeezed = MLX.squeezed(out, axis: -2)
+        return (squeezed * weights.asType(squeezed.dtype)[.ellipsis, .newAxis]).sum(axis: -2)
+    }
+}
+
+/// Gathered expert matmul with an explicit stacked weight `[k, out, in]` and
+/// local row indices, mirroring `SwitchLinear.callAsFunction` without touching
+/// the module (no hook, no captured weight). Bias-less only: Ling's experts have
+/// none, and the tiered decode checks before using it.
+func bailingV3TierGather(
+    _ x: MLXArray, _ projection: SwitchLinear, _ weight: MLXArray, _ scales: MLXArray?,
+    _ biases: MLXArray?, _ local: MLXArray
+) -> MLXArray {
+    if let q = projection as? QuantizedSwitchLinear, let scales {
+        return MLX.gatherQuantizedMM(
+            x, weight, scales: scales, biases: biases, rhsIndices: local, transpose: true,
+            groupSize: q.groupSize, bits: q.bits, mode: q.mode, sortedIndices: false)
+    }
+    return MLX.gatherMM(x, weight.swappedAxes(-1, -2), rhsIndices: local, sortedIndices: false)
 }
 
 final class BailingV3MoE: Module {
@@ -672,6 +710,21 @@ final class BailingV3MoE: Module {
         let flat = x.reshaped(-1, d)
         let (indices, weights) = gate(flat)
         let routed = switchMLP(flat, indices: indices, weights: weights).reshaped(b, l, d).asType(x.dtype)
+        return routed + sharedExperts(x)
+    }
+
+    /// Router only: `(indices [N, k], routing weights [N, k])`.
+    func route(_ x: MLXArray) -> (MLXArray, MLXArray) {
+        gate(x.reshaped(-1, x.dim(-1)))
+    }
+
+    /// Experts only, with weights resolved by `TierExpertResolver` (see
+    /// `BailingV3SwitchGLU.applyWithWeights`). Same dtype handling as above.
+    func apply(_ x: MLXArray, indices: MLXArray, weights: MLXArray, experts: TierExpertWeights) -> MLXArray {
+        let (b, l, d) = (x.dim(0), x.dim(1), x.dim(2))
+        let flat = x.reshaped(-1, d)
+        let routed = switchMLP.applyWithWeights(flat, indices: indices, weights: weights, experts: experts)
+            .reshaped(b, l, d).asType(x.dtype)
         return routed + sharedExperts(x)
     }
 }
@@ -743,6 +796,55 @@ final class BailingV3DecoderLayer: Module {
         if let moe = mlp as? BailingV3MoE { return moe(x) }
         return (mlp as! BailingV3MLP)(x)
     }
+
+    // MARK: - TIE-aware compiled decode bodies
+
+    var hasMoE: Bool { mlp is BailingV3MoE }
+
+    /// Expert projections usable by the compiled TIE path: all three
+    /// registered under per-expert streaming, quantized, without expert bias.
+    var tierProjections: TierExpertResolver.Projections? {
+        guard let moe = mlp as? BailingV3MoE,
+            moe.switchMLP.gateProj is QuantizedSwitchLinear, moe.switchMLP.gateProj.bias == nil,
+            moe.switchMLP.upProj is QuantizedSwitchLinear, moe.switchMLP.upProj.bias == nil,
+            moe.switchMLP.downProj is QuantizedSwitchLinear, moe.switchMLP.downProj.bias == nil
+        else { return nil }
+        return TierExpertResolver.Projections(
+            gate: moe.switchMLP.gateProj, up: moe.switchMLP.upProj, down: moe.switchMLP.downProj)
+    }
+
+    /// KDA layer up to its router: `(residual, normed, conv', rec', indices, routingWeights)`.
+    /// The MoE part runs in the next piece, once the routed experts are known.
+    func tierLinearPreMoe(
+        x: MLXArray, convState: MLXArray, recState: MLXArray
+    ) -> (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray, MLXArray) {
+        let (attention, newConvState, newRecState) = (attention as! BailingV3KDA).forward(
+            input: inputLayerNorm(x), convState: convState, recState: recState)
+        let hiddenStates = x + attention
+        let normed = postAttentionLayerNorm(hiddenStates)
+        let (indices, weights) = (mlp as! BailingV3MoE).route(normed)
+        return (hiddenStates, normed, newConvState, newRecState, indices, weights)
+    }
+
+    /// MLA layer after the eager cache step, up to its router.
+    func tierAttentionPostPre(x: MLXArray, attn: MLXArray, gate: MLXArray) -> (
+        MLXArray, MLXArray, MLXArray, MLXArray
+    ) {
+        let projected = (attention as! BailingV3MLA).postAttention(x: x, attention: attn, gate: gate)
+        let hiddenStates = x + projected
+        let normed = postAttentionLayerNorm(hiddenStates)
+        let (indices, weights) = (mlp as! BailingV3MoE).route(normed)
+        return (hiddenStates, normed, indices, weights)
+    }
+
+    /// The MoE half: `residual + routed(normed) + shared(normed)`.
+    func tierMoe(
+        residual: MLXArray, normed: MLXArray, indices: MLXArray, weights: MLXArray,
+        experts: [MLXArray]
+    ) -> MLXArray {
+        residual + (mlp as! BailingV3MoE).apply(
+            normed, indices: indices, weights: weights, experts: TierExpertWeights(arrays: experts))
+    }
 }
 
 public final class BailingMoeV3Inner: Module {
@@ -757,10 +859,31 @@ public final class BailingMoeV3Inner: Module {
     private let compiledSegments: CompiledDecodeSegmentCache
     private let useCompiledDecode: Bool
 
+    /// TIE (expert-streamed) decode: the same layers cut at every MoE router so
+    /// the routed experts' stacked weights enter the compiled function as
+    /// arguments. nil when a layer shape the schedule cannot express appears.
+    private let tierPieces: [TierDecodePiece]?
+    private var tierCompiled: CompiledDecodeSegmentCache?
+    private var tierProjections: [Int: TierExpertResolver.Projections]?
+    private let tierLock = NSLock()
+    /// NOVAMLX_TIE_EAGERPIECES=1 runs the tiered pieces uncompiled (same cuts,
+    /// same readbacks): the A/B that shows what compilation buys per piece.
+    private static var eagerPieces: Bool {
+        eagerPiecesOverride ?? (ProcessInfo.processInfo.environment["NOVAMLX_TIE_EAGERPIECES"] == "1")
+    }
+    nonisolated(unsafe) static var eagerPiecesOverride: Bool?
+    /// Tests force the tiered compiled decode on/off to compare against the
+    /// eager hooked path on the same weights.
+    nonisolated(unsafe) static var tieredDecodeOverride: Bool?
+    private var tierTraceSteps = 0
+
     /// Number of scheduled single-token compiled segments (traced lazily on first decode).
     var compiledDecodeSegmentCount: Int { decodeSegments.count }
 
-    func releaseCompiledDecode() { compiledSegments.release() }
+    func releaseCompiledDecode() {
+        compiledSegments.release()
+        tierLock.withLock { tierCompiled?.release() }
+    }
 
     init(_ args: BailingMoeV3Configuration) {
         _wordEmbeddings.wrappedValue = Embedding(embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
@@ -770,6 +893,9 @@ public final class BailingMoeV3Inner: Module {
         let segments = CompiledDecodeSegment.schedule(linearLayers: layers.map(\.isLinear))
         decodeSegments = segments
         compiledSegments = CompiledDecodeSegmentCache(count: segments.count)
+        tierPieces = Self.tierSchedule(layers: layers, segments: segments)
+        tierProjections = nil
+        tierCompiled = nil
         useCompiledDecode = ProcessInfo.processInfo.environment["NOVAMLX_BAILINGV3_EAGER"] == nil
         super.init()
     }
@@ -783,10 +909,16 @@ public final class BailingMoeV3Inner: Module {
         // TIE hooks swap Linear/SwitchLinear weights on every call; a compiled
         // trace would keep replaying the weights it captured. Eager under TIE.
         let tiered = TierHooks.switchLinearSyncHook != nil || TierHooks.linearSyncHook != nil
-        if useCompiledDecode, !tiered, inputs.dim(1) == 1, let cache,
-           let output = decodeStep(inputs, cache)
-        {
-            return output
+        if useCompiledDecode, inputs.dim(1) == 1, let cache {
+            // Under TIE the plain segments cannot be used (they capture the
+            // expert weights); the tiered variant is opt-in and otherwise the
+            // eager hooked path below runs.
+            if tiered, let output = decodeStepTiered(inputs, cache) {
+                return output
+            }
+            if !tiered, let output = decodeStep(inputs, cache) {
+                return output
+            }
         }
         var h = wordEmbeddings(inputs)
         for (i, layer) in layers.enumerated() {
@@ -908,6 +1040,356 @@ public final class BailingMoeV3Inner: Module {
         }
 
         return carry
+    }
+
+    // MARK: - TIE-aware compiled decode (expert weights as function arguments)
+
+    /// One compiled piece of a tiered decode step. A step alternates compiled
+    /// pieces with one route readback per MoE layer; nothing else syncs.
+    private enum TierDecodePiece {
+        /// MLA layer's post-attention part up to its router: `[x, attn, gate] -> [h, normed, idx, w]`.
+        case postPre(Int)
+        enum Terminal {
+            /// A KDA layer with a MoE MLP, ending right after its router.
+            case router(Int)
+            /// An MLA layer's pre-RoPE projections (the eager cache step follows).
+            case mlaPre(Int)
+            /// End of the model (final norm applied).
+            case end
+        }
+        /// `[h] (+ [normed, idx, w] + 10 expert arrays when `moeFirst` is set) + [conv, rec] per linear layer`.
+        /// KDA layers before the terminal run whole (they have a dense MLP).
+        case run(moeFirst: Int?, linear: [Int], terminal: Terminal)
+    }
+
+    /// Cut every segment of the plain schedule at its MoE routers. nil when an
+    /// MLA layer has a dense MLP (no router to split on; Ling never does).
+    private static func tierSchedule(
+        layers: [BailingV3DecoderLayer], segments: [CompiledDecodeSegment]
+    ) -> [TierDecodePiece]? {
+        var pieces: [TierDecodePiece] = []
+        for segment in segments {
+            var moeFirst: Int? = nil
+            if let post = segment.attentionPostLayer {
+                guard layers[post].hasMoE else { return nil }
+                pieces.append(.postPre(post))
+                moeFirst = post
+            }
+            var dense: [Int] = []
+            for layerIndex in segment.linearLayers {
+                if layers[layerIndex].hasMoE {
+                    pieces.append(.run(moeFirst: moeFirst, linear: dense + [layerIndex], terminal: .router(layerIndex)))
+                    moeFirst = layerIndex
+                    dense = []
+                } else {
+                    dense.append(layerIndex)
+                }
+            }
+            if let pre = segment.attentionPreLayer {
+                pieces.append(.run(moeFirst: moeFirst, linear: dense, terminal: .mlaPre(pre)))
+            } else {
+                pieces.append(.run(moeFirst: moeFirst, linear: dense, terminal: .end))
+            }
+        }
+        return pieces
+    }
+
+    /// Compile/trace a piece with the TIE hooks off. A piece never calls
+    /// SwitchLinear (expert weights are arguments), and its dense Linears are
+    /// already resident from the prefill, so the hooks have nothing to do inside
+    /// it -- and while the piece is first traced they would spawn prefetch tasks
+    /// that load shards on other threads, which breaks the trace and leaves the
+    /// piece running uncompiled (measured: 2 ms vs 0.85 ms per piece).
+    private func callTierPiece(
+        _ compiled: CompiledDecodeSegmentCache, at index: Int, arguments: [MLXArray]
+    ) -> [MLXArray] {
+        let linearHook = TierHooks.linearSyncHook
+        let switchHook = TierHooks.switchLinearSyncHook
+        TierHooks.linearSyncHook = nil
+        TierHooks.switchLinearSyncHook = nil
+        defer {
+            TierHooks.linearSyncHook = linearHook
+            TierHooks.switchLinearSyncHook = switchHook
+        }
+        return compiled.call(at: index, arguments: arguments) { [unowned self] arguments in
+            self.tierPieceBody(at: index, arguments)
+        }
+    }
+
+    private static func describe(_ piece: TierDecodePiece) -> String {
+        switch piece {
+        case .postPre(let l): return "postPre(\(l))"
+        case .run(let moeFirst, let linear, let terminal):
+            var s = "run(moeFirst: \(moeFirst.map(String.init) ?? "nil"), linear: \(linear), "
+            switch terminal {
+            case .router(let l): s += "router(\(l))"
+            case .mlaPre(let l): s += "mlaPre(\(l))"
+            case .end: s += "end"
+            }
+            return s + ")"
+        }
+    }
+
+    private func tierPieceBody(at index: Int, _ arguments: [MLXArray]) -> [MLXArray] {
+        switch tierPieces![index] {
+        case .postPre(let layer):
+            let (h, normed, idx, w) = layers[layer].tierAttentionPostPre(
+                x: arguments[0], attn: arguments[1], gate: arguments[2])
+            return [h, normed, idx, w]
+
+        case .run(let moeFirst, let linear, let terminal):
+            var h = arguments[0]
+            var cursor = 1
+            if let moeLayer = moeFirst {
+                h = layers[moeLayer].tierMoe(
+                    residual: h, normed: arguments[cursor], indices: arguments[cursor + 1],
+                    weights: arguments[cursor + 2], experts: Array(arguments[(cursor + 3)..<(cursor + 13)]))
+                cursor += 13
+            }
+            var states: [MLXArray] = []
+            for (stateIndex, layerIndex) in linear.enumerated() {
+                let conv = arguments[cursor + 2 * stateIndex]
+                let rec = arguments[cursor + 2 * stateIndex + 1]
+                if case .router(let terminalLayer) = terminal, terminalLayer == layerIndex {
+                    let (h2, normed, conv2, rec2, idx, w) = layers[layerIndex].tierLinearPreMoe(
+                        x: h, convState: conv, recState: rec)
+                    states.append(conv2)
+                    states.append(rec2)
+                    return [h2, normed, idx, w] + states
+                }
+                let (h2, conv2, rec2) = layers[layerIndex].linearLayerBody(
+                    x: h, convState: conv, recState: rec)
+                h = h2
+                states.append(conv2)
+                states.append(rec2)
+            }
+            switch terminal {
+            case .router:
+                return states
+            case .mlaPre(let layer):
+                let (q, qPe, kPe, kv, g) = layers[layer].attentionPreBody(h)
+                return [q, qPe, kPe, kv, g] + states
+            case .end:
+                if index == tierPieces!.count - 1 { h = norm(h) }
+                return [h] + states
+            }
+        }
+    }
+
+    /// Number of tiered pieces (compiled lazily on first decode under TIE).
+    var tierDecodePieceCount: Int { tierPieces?.count ?? 0 }
+
+    /// The routed experts of `layer`: reads the router output back (the step's
+    /// one sync for this layer) and stacks the experts.
+    private func tierResolve(
+        layer: Int, normed: MLXArray, idx: MLXArray, w: MLXArray
+    ) -> (layer: Int, normed: MLXArray, idx: MLXArray, w: MLXArray, experts: [MLXArray])? {
+        guard let projections = tierProjections?[layer] else { return nil }
+        let raw: [Int]
+        if idx.dtype == .int32 {
+            raw = idx.asArray(Int32.self).map(Int.init)
+        } else if idx.dtype == .uint32 {
+            raw = idx.asArray(UInt32.self).map(Int.init)
+        } else {
+            raw = idx.asArray(Int.self)
+        }
+        do {
+            let experts = try TierExpertResolver.resolve(projections, rawIndices: raw, indicesShape: idx.shape)
+            return (layer, normed, idx, w, experts.arrays)
+        } catch {
+            NovaMLXLog.error("[TIE] layer \(layer): expert resolve failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// One single-token step under TIE: compiled pieces, one route readback per
+    /// MoE layer. Returns nil (caller falls back to the eager hooked path)
+    /// when the caches or a layer's projections do not fit.
+    private func decodeStepTiered(_ inputs: MLXArray, _ cache: [KVCache]) -> MLXArray? {
+        guard let pieces = tierPieces, useCompiledDecode else { return nil }
+        // Opt-in: one readback per MoE layer costs a GPU idle gap per layer, and
+        // the GPU drops its clock in that gap (measured 2-5x on the next piece),
+        // so on a single sequence this is not faster than the eager hooked path.
+        // It is exact and keeps the decode compiled where the eager path cannot.
+        let enabled = Self.tieredDecodeOverride ?? (ProcessInfo.processInfo.environment["NOVAMLX_BAILINGV3_TIERED_DECODE"] == "1")
+        guard enabled else { return nil }
+        let embedded = wordEmbeddings(inputs)
+        guard embedded.dtype == .float16 || embedded.dtype == .bfloat16 else { return nil }
+        guard cache.count == layers.count else { return nil }
+        if let firstLinear = layers.firstIndex(where: \.isLinear),
+            createSSMMask(h: inputs, cache: cache[firstLinear] as? MambaCache) != nil
+        {
+            return nil
+        }
+        var mambaCaches = [MambaCache?](repeating: nil, count: layers.count)
+        for (index, layer) in layers.enumerated() {
+            if layer.isLinear {
+                guard layer.attention is BailingV3KDA,
+                    let mambaCache = cache[index] as? MambaCache,
+                    mambaCache[0] != nil, mambaCache[1] != nil
+                else { return nil }
+                mambaCaches[index] = mambaCache
+            } else {
+                guard layer.attention is BailingV3MLA, usesPlainAttentionCacheRoute(cache[index]),
+                    case .none = createAttentionMask(h: inputs, cache: cache[index])
+                else { return nil }
+            }
+        }
+
+        tierLock.lock()
+        if tierProjections == nil {
+            var projections: [Int: TierExpertResolver.Projections] = [:]
+            for (index, layer) in layers.enumerated() where layer.hasMoE {
+                guard let p = layer.tierProjections else {
+                    tierLock.unlock()
+                    return nil
+                }
+                projections[index] = p
+            }
+            // One trial resolve: affine experts must carry quantization biases
+            // (gatherQuantizedMM throws otherwise), with any shard missing.
+            if let first = projections.keys.min() {
+                if let resolved = try? TierExpertResolver.resolve(projections[first]!, rawIndices: Array(0..<8), indicesShape: [1, 8]),
+                    resolved.gateScales != nil, resolved.gateBiases == nil
+                {
+                    NovaMLXLog.warning("[TIE] tiered decode off: layer \(first) affine experts without quantization biases")
+                    tierLock.unlock()
+                    return nil
+                }
+            }
+            tierProjections = projections
+            tierCompiled = CompiledDecodeSegmentCache(count: pieces.count)
+            NovaMLXLog.info("[TIE] tiered decode: \(pieces.count) compiled pieces, \(projections.count) MoE routers")
+        }
+        guard let compiled = tierCompiled, tierProjections != nil else {
+            tierLock.unlock()
+            return nil
+        }
+        tierLock.unlock()
+
+        var carry = embedded
+        var pendingAttention: [MLXArray] = []
+        var nextMoe: (layer: Int, normed: MLXArray, idx: MLXArray, w: MLXArray, experts: [MLXArray])? = nil
+        var advanced: [Int] = []
+
+        // NOVAMLX_TIE_TRACE: "1" logs one summary line per step (CPU time in the
+        // pieces, time in the route readbacks + resolve, eager attention); "2"
+        // also evaluates every piece before its readback -- splitting the GPU
+        // time of the piece from the readback wait -- and prints each piece of
+        // the second step.
+        let traceMode = ProcessInfo.processInfo.environment["NOVAMLX_TIE_TRACE"]
+        let tracing = traceMode != nil
+        if tracing { tierTraceSteps &+= 1 }
+        let stepStart = DispatchTime.now()
+        var resolveNs: UInt64 = 0
+        var pieceNs: UInt64 = 0
+        var attentionNs: UInt64 = 0
+        var gpuNs: UInt64 = 0
+
+        // Call one piece and account its CPU time. Trace mode 2 evaluates it too.
+        func callPiece(_ index: Int, _ arguments: [MLXArray]) -> [MLXArray] {
+            let t = DispatchTime.now()
+            let out = Self.eagerPieces
+                ? tierPieceBody(at: index, arguments)
+                : callTierPiece(compiled, at: index, arguments: arguments)
+            if tracing { pieceNs &+= DispatchTime.now().uptimeNanoseconds - t.uptimeNanoseconds }
+            if traceMode == "2" {
+                let te = DispatchTime.now()
+                MLX.eval(out)
+                let ms = Double(DispatchTime.now().uptimeNanoseconds - te.uptimeNanoseconds) / 1e6
+                gpuNs &+= UInt64(ms * 1e6)
+                if tierTraceSteps == 2 {
+                    NovaMLXLog.info(String(
+                        format: "[TIE-TRACE]   piece %d %@: %.2f ms", index, Self.describe(pieces[index]), ms))
+                }
+            }
+            return out
+        }
+
+        // Read the router output of `out` back and resolve the routed experts.
+        func resolveRouter(_ out: [MLXArray], layer: Int) -> (
+            layer: Int, normed: MLXArray, idx: MLXArray, w: MLXArray, experts: [MLXArray]
+        )? {
+            let t = DispatchTime.now()
+            guard let resolved = tierResolve(layer: layer, normed: out[1], idx: out[2], w: out[3]) else {
+                return nil
+            }
+            if tracing { resolveNs &+= DispatchTime.now().uptimeNanoseconds - t.uptimeNanoseconds }
+            return resolved
+        }
+
+        for (index, piece) in pieces.enumerated() {
+            switch piece {
+            case .postPre(let layer):
+                guard pendingAttention.count == 2 else { return stepFail("postPre \(layer) without attention") }
+                let out = callPiece(index, [carry, pendingAttention[0], pendingAttention[1]])
+                guard let resolved = resolveRouter(out, layer: layer) else {
+                    return stepFail("postPre \(layer) resolve")
+                }
+                nextMoe = resolved
+                pendingAttention = []
+
+            case .run(let moeFirst, let linear, let terminal):
+                var arguments = [carry]
+                if let moeLayer = moeFirst {
+                    guard let pending = nextMoe, pending.layer == moeLayer else {
+                        return stepFail("piece \(index) expected MoE \(moeLayer)")
+                    }
+                    arguments += [pending.normed, pending.idx, pending.w] + pending.experts
+                    nextMoe = nil
+                }
+                for layerIndex in linear {
+                    let mambaCache = mambaCaches[layerIndex]!
+                    arguments.append(mambaCache[0]!)
+                    arguments.append(mambaCache[1]!)
+                }
+                let out = callPiece(index, arguments)
+                let stateOffset: Int
+                switch terminal {
+                case .router(let layer):
+                    carry = out[0]
+                    guard let resolved = resolveRouter(out, layer: layer) else {
+                        return stepFail("router \(layer) resolve")
+                    }
+                    nextMoe = resolved
+                    stateOffset = 4
+                case .mlaPre(let layer):
+                    let t = DispatchTime.now()
+                    let attention = attentionCacheStep(
+                        layer: layer, queries: out[0], qPe: out[1], kPe: out[2], kvLatent: out[3],
+                        cache: cache[layer])
+                    pendingAttention = [attention, out[4]]
+                    if tracing { attentionNs &+= DispatchTime.now().uptimeNanoseconds - t.uptimeNanoseconds }
+                    stateOffset = 5
+                case .end:
+                    carry = out[0]
+                    stateOffset = 1
+                }
+                for (stateIndex, layerIndex) in linear.enumerated() {
+                    let mambaCache = mambaCaches[layerIndex]!
+                    mambaCache[0] = out[stateOffset + 2 * stateIndex]
+                    mambaCache[1] = out[stateOffset + 2 * stateIndex + 1]
+                    advanced.append(layerIndex)
+                }
+            }
+        }
+        for layerIndex in advanced {
+            mambaCaches[layerIndex]!.advance(1)
+        }
+        if tracing {
+            let total = Double(DispatchTime.now().uptimeNanoseconds - stepStart.uptimeNanoseconds) / 1e6
+            NovaMLXLog.info(String(
+                format: "[TIE-TRACE] tiered step %.1f ms: pieces %.1f ms (gpu %.1f ms), resolve %.1f ms, attention %.1f ms, compiled %d/%d, MLX active %.1f GB",
+                total, Double(pieceNs) / 1e6, Double(gpuNs) / 1e6, Double(resolveNs) / 1e6,
+                Double(attentionNs) / 1e6, compiled.compiledCount, pieces.count,
+                Double(Memory.activeMemory) / 1e9))
+        }
+        return carry
+
+        func stepFail(_ reason: String) -> MLXArray? {
+            if tracing { NovaMLXLog.warning("[TIE-TRACE] tiered step fell back: \(reason)") }
+            return nil
+        }
     }
 
     /// RoPE, KV growth and SDPA are the dynamic boundary between two compiled segments.

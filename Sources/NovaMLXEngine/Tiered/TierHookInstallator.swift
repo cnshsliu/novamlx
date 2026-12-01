@@ -29,6 +29,32 @@ private extension String {
 
 public enum TierHookInstallator {
     private nonisolated(unsafe) static var installed = false
+
+    /// NOVAMLX_TIE_TRACE=1: per-token breakdown of the per-expert hook
+    /// (route readback sync / expert load / stack+eval / SSD ops).
+    private nonisolated(unsafe) static let traceEnabled = ProcessInfo.processInfo.environment["NOVAMLX_TIE_TRACE"] == "1"
+    private nonisolated(unsafe) static var trace = TierTrace()
+    private nonisolated(unsafe) static var traceLastLayer = -1
+    private struct TierTrace {
+        var token = 0
+        var indicesS: Double = 0
+        var roundTripS: Double = 0
+        var loadS: Double = 0
+        var stackS: Double = 0
+        var ssdOps = 0
+        var layers = 0
+        var missExperts = 0
+    }
+    private static func traceFlush() {
+        let t = trace
+        guard t.layers > 0 else { return }
+        let line = String(
+            format: "[TIE-TRACE] token %d layers %d: indices %.1f ms (round-trip %.1f ms), load %.1f ms (%d experts), stack %.1f ms, ssdOps %d",
+            t.token, t.layers, t.indicesS * 1000, t.roundTripS * 1000, t.loadS * 1000, t.missExperts, t.stackS * 1000, t.ssdOps)
+        NovaMLXLog.info(line)
+        trace = TierTrace()
+        trace.token = t.token + 1
+    }
     private nonisolated(unsafe) static var installLock = NSLock()
 
     /// Toggle for Phase 3: when true, the SwitchLinear hook materializes
@@ -150,12 +176,26 @@ public enum TierHookInstallator {
             expertIDs = hit.expertIDs
             localArray = hit.localIndices
         } else {
+            let t0 = DispatchTime.now()
             let raw = materializeIndices(indices)
+            if traceEnabled {
+                trace.indicesS += elapsed(t0)
+                // Second readback with nothing pending = pure round-trip cost;
+                // the difference is what the GPU was still busy with.
+                let t1 = DispatchTime.now()
+                _ = materializeIndices(indices)
+                trace.roundTripS += elapsed(t1)
+            }
             if raw.isEmpty { return }
             rawIndices = raw
             expertIDs = Array(Set(raw)).sorted()
         }
         if expertIDs.isEmpty { return }
+        if traceEnabled {
+            if ctx.layerIdx < traceLastLayer { traceFlush() }
+            traceLastLayer = ctx.layerIdx
+            trace.layers += 1
+        }
 
         ctx.policy.heatMap.record(layer: ctx.layerIdx, experts: expertIDs)
 
@@ -180,8 +220,15 @@ public enum TierHookInstallator {
         }
 
         do {
+            let tLoad = DispatchTime.now()
+            let ssdBefore = traceEnabled ? ctx.policy.weightManager.ssdReadOps : 0
             let loaded = try ctx.policy.weightManager.loadActivatedExperts(
                 layer: ctx.layerIdx, expertIDs: expertIDs)
+            if traceEnabled {
+                trace.loadS += elapsed(tLoad)
+                trace.ssdOps += Int(ctx.policy.weightManager.ssdReadOps - ssdBefore)
+                trace.missExperts += expertIDs.count
+            }
 
             var weights: [MLXArray] = []
             var biasesList: [MLXArray] = []
@@ -223,22 +270,18 @@ public enum TierHookInstallator {
                 return
             }
 
-            let stackedWeight = MLX.stacked(weights, axis: 0)
-            MLX.eval(stackedWeight)
-            sw.weight = stackedWeight
+            // Lazy: the stack is one small concat kernel that the step's next
+            // sync evaluates anyway. Eager evals here cost one GPU round trip per
+            // projection per layer (~30 ms/token on Ling) and bought nothing.
+            let tStack = DispatchTime.now()
+            sw.weight = MLX.stacked(weights, axis: 0)
             if hasBias && biasesList.count == weights.count {
-                let stackedBias = MLX.stacked(biasesList, axis: 0)
-                MLX.eval(stackedBias)
-                sw.bias = stackedBias
+                sw.bias = MLX.stacked(biasesList, axis: 0)
             }
             if let q = sw as? QuantizedSwitchLinear, hasScales {
-                let stackedScales = MLX.stacked(scalesList, axis: 0)
-                MLX.eval(stackedScales)
-                q.scales = stackedScales
+                q.scales = MLX.stacked(scalesList, axis: 0)
                 if !qBiasesList.isEmpty && qBiasesList.count == weights.count {
-                    let stackedQBiases = MLX.stacked(qBiasesList, axis: 0)
-                    MLX.eval(stackedQBiases)
-                    q.biases = stackedQBiases
+                    q.biases = MLX.stacked(qBiasesList, axis: 0)
                 }
             }
 
@@ -252,6 +295,7 @@ public enum TierHookInstallator {
                 remapped = MLXArray(localInts).asType(.int32).reshaped(indices.shape)
             }
             sw.tieLocalIndices = remapped
+            if traceEnabled { trace.stackS += elapsed(tStack) }
             cache.rememberForward(
                 layer: ctx.layerIdx, indicesId: indicesId,
                 expertIDs: expertIDs, localIndices: remapped
@@ -265,7 +309,10 @@ public enum TierHookInstallator {
 
     /// Overlap next-layer I/O with this layer's GEMM. Same expert IDs are a
     /// cheap heuristic (MoE layers are correlated); heat-map top-k fills gaps.
+    private static let prefetchDisabled = ProcessInfo.processInfo.environment["NOVAMLX_TIE_NOPREFETCH"] == "1"
+
     private static func prefetchAhead(ctx: TierHookContext, expertIDs: [Int]) {
+        guard !prefetchDisabled else { return }
         let wm = ctx.policy.weightManager
         let current = ctx.layerIdx
         guard current >= 0 else { return }
@@ -289,6 +336,10 @@ public enum TierHookInstallator {
         } else {
             wm.prefetchLayer(next)
         }
+    }
+
+    private static func elapsed(_ t0: DispatchTime) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1e9
     }
 
     private static func materializeIndices(_ indices: MLXArray) -> [Int] {
