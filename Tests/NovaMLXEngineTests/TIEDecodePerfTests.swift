@@ -196,7 +196,9 @@ struct TIEDecodePerfTests {
             var times: [Double] = []
             var prev = Date()
             var n = 0
-            while it.next() != nil {
+            var generated: [Int] = []
+            while let token = it.next() {
+                generated.append(token)
                 let now = Date()
                 if n == 0 {
                     first = now.timeIntervalSince(t0)
@@ -213,6 +215,7 @@ struct TIEDecodePerfTests {
                          mean * 1000, mean > 0 ? 1 / mean : 0, (times.max() ?? 0) * 1000,
                          Double(MLX.Memory.activeMemory) / 1e9,
                          Double(MLX.Memory.cacheMemory) / 1e9, Double(MLX.Memory.memoryLimit) / 1e9))
+            print("TIE-PERF text: \(tokenizer.decode(tokenIds: generated).prefix(200).replacingOccurrences(of: "\n", with: " "))")
             let (t0b, _, t2) = policy?.weightManager.tierSizes() ?? (0, 0, 0)
             print(String(format: "TIE-PERF expert cache hits %d misses %d (%.0f%% hit)",
                          policy?.weightManager.expertCacheHits ?? 0, policy?.weightManager.expertCacheMisses ?? 0,

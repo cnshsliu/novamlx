@@ -147,7 +147,7 @@ final class TierSpeedTests: XCTestCase {
         XCTAssertNil(cache.reuseForward(layer: 4, indicesId: id))
 
         let local = MLXArray([Int32(0), Int32(1)])
-        cache.rememberForward(layer: 4, indicesId: id, expertIDs: [1, 3], localIndices: local)
+        cache.rememberForward(layer: 4, indicesId: id, indices: indices, expertIDs: [1, 3], localIndices: local)
 
         let hit = cache.reuseForward(layer: 4, indicesId: id)
         XCTAssertNotNil(hit)
@@ -156,6 +156,24 @@ final class TierSpeedTests: XCTestCase {
         let other = MLXArray([Int32(1), Int32(3)])
         XCTAssertNil(cache.reuseForward(layer: 4, indicesId: ObjectIdentifier(other)),
                      "a new indices tensor is a new forward")
+    }
+
+    /// The memo keys on ObjectIdentifier, so it must own the indices object:
+    /// a freed object's address can be reused by the next token's indices, and
+    /// the memo would then serve the previous token's expert set (seen as
+    /// garbage output under a 16 GB tier-1 budget, where eviction churns
+    /// allocations). This failed before the cache kept a strong reference.
+    func testForwardCacheKeepsIndicesObjectAlive() {
+        let cache = TierHotPathCache()
+        var indices: MLXArray? = MLXArray([Int32(7), Int32(9)])
+        weak var weakIndices = indices
+        let id = ObjectIdentifier(indices!)
+        cache.rememberForward(
+            layer: 2, indicesId: id, indices: indices!, expertIDs: [7, 9],
+            localIndices: MLXArray([Int32(0), Int32(1)]))
+        indices = nil
+        XCTAssertNotNil(weakIndices, "the memo must keep the indices object it is keyed on alive")
+        XCTAssertEqual(cache.reuseForward(layer: 2, indicesId: id)?.expertIDs, [7, 9])
     }
 
     func testStackedSetMatchDetectsSameExperts() {

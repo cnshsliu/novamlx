@@ -16,6 +16,11 @@ public final class TierHotPathCache: @unchecked Sendable {
     private let lock = NSLock()
     private var lastLayer: Int = -1
     private var lastIndicesId: ObjectIdentifier?
+    /// Strong reference to the indices object the id above was taken from.
+    /// MLXArray is a class, so a freed object's address can be handed to the
+    /// next token's indices and a bare ObjectIdentifier would then "hit" with the
+    /// previous token's expert set. Holding the object keeps its address ours.
+    private var lastIndices: MLXArray?
     private var lastExpertIDs: [Int] = []
     private var lastLocalIndices: MLXArray?
     private var lastStack: [ObjectIdentifier: [Int]] = [:]
@@ -33,12 +38,14 @@ public final class TierHotPathCache: @unchecked Sendable {
     public func rememberForward(
         layer: Int,
         indicesId: ObjectIdentifier,
+        indices: MLXArray,
         expertIDs: [Int],
         localIndices: MLXArray
     ) {
         lock.lock(); defer { lock.unlock() }
         lastLayer = layer
         lastIndicesId = indicesId
+        lastIndices = indices
         lastExpertIDs = expertIDs
         lastLocalIndices = localIndices
     }
@@ -57,6 +64,7 @@ public final class TierHotPathCache: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         lastLayer = -1
         lastIndicesId = nil
+        lastIndices = nil
         lastExpertIDs = []
         lastLocalIndices = nil
         lastStack.removeAll()

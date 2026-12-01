@@ -210,7 +210,7 @@ public enum TierHookInstallator {
                     .asType(.int32)
                     .reshaped(indices.shape)
                 cache.rememberForward(
-                    layer: ctx.layerIdx, indicesId: indicesId,
+                    layer: ctx.layerIdx, indicesId: indicesId, indices: indices,
                     expertIDs: expertIDs, localIndices: remapped
                 )
             }
@@ -297,7 +297,7 @@ public enum TierHookInstallator {
             sw.tieLocalIndices = remapped
             if traceEnabled { trace.stackS += elapsed(tStack) }
             cache.rememberForward(
-                layer: ctx.layerIdx, indicesId: indicesId,
+                layer: ctx.layerIdx, indicesId: indicesId, indices: indices,
                 expertIDs: expertIDs, localIndices: remapped
             )
             cache.rememberStacked(id: id, uniqueSorted: expertIDs)
