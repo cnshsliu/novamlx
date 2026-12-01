@@ -151,6 +151,13 @@ public enum ExpertShardConverter {
         let workShards = work.appendingPathComponent(shardsDirName)
         try fm.createDirectory(at: workShards, withIntermediateDirectories: true)
 
+        let cfg = config(at: modelDir)
+        mtpLayer = mtpLayerIndex(cfg: cfg)
+        defer { mtpLayer = nil }
+        if let mtp = mtpLayer {
+            NovaMLXLog.info("[TIE] converting NextN layer \(mtp) as mtp.* (num_nextn_predict_layers=1)")
+        }
+
         let files = topLevelSafetensors(in: modelDir)
         guard !files.isEmpty else {
             throw NovaMLXError.tieConversionFailed(modelDir.lastPathComponent, "No safetensors files")
@@ -184,6 +191,17 @@ public enum ExpertShardConverter {
             }
         }
 
+        if let mtp = mtpLayer {
+            // Deeper MTP layers (model.layers.<mtp+1>...) are not loaded; leave them out.
+            let prefix = "model.layers."
+            tier0.removeAll { name in
+                guard name.hasPrefix(prefix),
+                      let dot = name.dropFirst(prefix.count).firstIndex(of: "."),
+                      let idx = Int(name.dropFirst(prefix.count)[..<dot])
+                else { return false }
+                return idx > mtp
+            }
+        }
         let layerBuckets = splitLayers(&tier0)
         var nameToLayer: [String: Int] = [:]
         for (L, names) in layerBuckets {
@@ -281,9 +299,26 @@ public enum ExpertShardConverter {
             strategy = .none
         }
 
-        let cfg = (try? Data(contentsOf: modelDir.appendingPathComponent("config.json")))
-            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        let arch = (cfg?["model_type"] as? String) ?? "unknown"
+        let arch = (cfg["model_type"] as? String) ?? "unknown"
+        var quantization: TierManifest.QuantizationInfo?
+        if cfg["quantization"] == nil {
+            // Input dims per projection: gate/up read hidden_size, down reads the
+            // expert's intermediate size.
+            let hidden = (cfg["hidden_size"] as? Int) ?? 0
+            let intermediate = (cfg["moe_intermediate_size"] as? Int)
+                ?? (cfg["intermediate_size"] as? Int) ?? 0
+            for (key, tensor) in pendingStacked where key.suffix == "weight" {
+                let inputDim = key.proj == "down_proj" ? intermediate : hidden
+                guard let scales = pendingStacked[StackedKey(layer: key.layer, proj: key.proj, suffix: "scales")],
+                      let inferred = stackedQuantization(weight: tensor, scales: scales, inputDim: inputDim)
+                else { continue }
+                quantization = inferred
+                break
+            }
+            if let quantization {
+                NovaMLXLog.info("[TIE] shard quantization from stacked experts: \(quantization.bits)-bit group \(quantization.groupSize)")
+            }
+        }
 
         let manifest = TierManifest(
             version: 1,
@@ -297,7 +332,8 @@ public enum ExpertShardConverter {
             tier0Bytes: tier0Bytes,
             expertCount: expertEntries.count,
             experts: expertEntries,
-            layers: layerEntries
+            layers: layerEntries,
+            quantization: quantization
         )
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -316,6 +352,40 @@ public enum ExpertShardConverter {
     }
 
     // MARK: - Internals
+
+    private static func config(at modelDir: URL) -> [String: Any] {
+        (try? Data(contentsOf: modelDir.appendingPathComponent("config.json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    }
+
+    /// The index of the checkpoint's NextN (MTP) layer — `num_hidden_layers`, the
+    /// layer appended after the trunk — so its per-layer shard gets the names the
+    /// Swift model loads it under (`mtp.*`, see BailingMoeV3Model.sanitize).
+    /// `num_nextn_predict_layers` must be 1: deeper MTP layers are dropped.
+    private static func mtpLayerIndex(cfg: [String: Any]) -> Int? {
+        let nextn = (cfg["num_nextn_predict_layers"] as? Int) ?? 0
+        let layers = (cfg["num_hidden_layers"] as? Int) ?? 0
+        return (nextn == 1 && layers > 0) ? layers : nil
+    }
+
+    /// Affine spec of a stacked expert tensor pair given the projection's input
+    /// dimension: packed `[E, out, in*bits/32]`, scales `[E, out, in/group]` ->
+    /// group = in / scales_in, bits = 32 * packed_in / in. The input dimension
+    /// is needed: (bits, group) is only observable through their product otherwise.
+    static func stackedQuantization(
+        weight: MLXArray, scales: MLXArray, inputDim: Int
+    ) -> TierManifest.QuantizationInfo? {
+        guard weight.ndim == 3, scales.ndim == 3, weight.dim(0) == scales.dim(0),
+              weight.dim(1) == scales.dim(1), scales.dim(2) > 0, inputDim > 0,
+              inputDim % scales.dim(2) == 0, inputDim % weight.dim(2) == 0
+        else { return nil }
+        let group = inputDim / scales.dim(2)
+        let packFactor = inputDim / weight.dim(2)
+        guard [32, 64, 128, 256].contains(group), packFactor > 0, 32 % packFactor == 0 else {
+            return nil
+        }
+        return .init(bits: 32 / packFactor, groupSize: group)
+    }
 
     private enum Kind {
         case skip
@@ -397,8 +467,17 @@ public enum ExpertShardConverter {
         return byLayer
     }
 
+    /// Set for the duration of a conversion; see `mtpLayerIndex(cfg:)`.
+    private nonisolated(unsafe) static var mtpLayer: Int?
+
     private static func swiftTensorName(_ name: String) -> String {
         var k = name
+        if let mtp = mtpLayer, k.hasPrefix("model.layers.\(mtp).") {
+            let rest = String(k.dropFirst("model.layers.\(mtp).".count))
+            let headKeys: Set<String> = ["enorm", "hnorm", "eh_proj", "final_layernorm"]
+            let first = rest.split(separator: ".").first.map(String.init) ?? ""
+            return headKeys.contains(first) ? "mtp." + rest : "mtp.layer." + rest
+        }
         if k.hasPrefix("language_model.head.") {
             k = "lm_head." + k.dropFirst("language_model.head.".count)
         } else if k.hasPrefix("language_model.") {

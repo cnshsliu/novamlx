@@ -780,7 +780,10 @@ public final class BailingMoeV3Inner: Module {
 
     /// Internal opt-out lets correctness tests compare both paths on the same weights.
     func forward(_ inputs: MLXArray, cache: [KVCache]?, useCompiledDecode: Bool) -> MLXArray {
-        if useCompiledDecode, inputs.dim(1) == 1, let cache,
+        // TIE hooks swap Linear/SwitchLinear weights on every call; a compiled
+        // trace would keep replaying the weights it captured. Eager under TIE.
+        let tiered = TierHooks.switchLinearSyncHook != nil || TierHooks.linearSyncHook != nil
+        if useCompiledDecode, !tiered, inputs.dim(1) == 1, let cache,
            let output = decodeStep(inputs, cache)
         {
             return output

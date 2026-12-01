@@ -1,13 +1,8 @@
-import MLX
+import MLXNN
 
-/// Callbacks the tiered loader installs around Linear and SwitchLinear calls.
-///
-/// Current mlx-swift does not define this type or invoke it from those layers.
-/// NovaMLX still assigns the hooks: DeepSeek V4 calls `linearSyncHook` directly,
-/// and the installer records expert ids when a model invokes the switch hook.
-public enum TierHooks {
-    public nonisolated(unsafe) static var linearHook: ((AnyObject) -> Void)?
-    public nonisolated(unsafe) static var switchLinearHook: ((AnyObject) -> Void)?
-    public nonisolated(unsafe) static var linearSyncHook: ((AnyObject) -> Void)?
-    public nonisolated(unsafe) static var switchLinearSyncHook: ((AnyObject, MLXArray) -> Void)?
-}
+/// Callbacks MLXNN's Linear and SwitchLinear invoke on every call. This is the
+/// same `TierHooks` the layers read: a separate NovaMLX declaration used to
+/// shadow MLXNN's here, so the installer wrote hooks nothing ever called and
+/// the lazy shard loads only ran where a model called the hook itself (DeepSeek
+/// V4). Every other TIE model, Ling included, kept its random init.
+public typealias TierHooks = MLXNN.TierHooks

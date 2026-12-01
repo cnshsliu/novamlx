@@ -101,7 +101,12 @@ public final class ModelContainer: @unchecked Sendable {
         // lazy-loaded Linear/SwitchLinear weights in unified memory; budget =
         // reservation - safetyReserve (Tier 0 + KV cache come from reservation
         // too, so leave 2GB headroom).
-        if let ticket = wiredReservationTicket?.size {
+        if let mb = ProcessInfo.processInfo.environment["NOVA_TIE_TIER1_MB"], let bytes = Int(mb), bytes > 0 {
+            policy.weightManager.tier1BudgetBytes = Int64(bytes) * 1_048_576
+            NovaMLXLog.info("[TIE] tier1BudgetBytes=\(mb)MB (NOVA_TIE_TIER1_MB)")
+        } else if let ticket = wiredReservationTicket?.size, ticket > 4 * 1024 * 1024 * 1024 {
+            // A reservation that covers tier 0 + KV + tier 1 sizes the budget; one
+            // that only covers a small tier 0 (a streamed MoE) leaves the default.
             let safetyReserve: Int = 2 * 1024 * 1024 * 1024
             let budget = max(512 * 1024 * 1024, ticket - safetyReserve)  // floor 512MB
             policy.weightManager.tier1BudgetBytes = Int64(budget)
@@ -113,6 +118,51 @@ public final class ModelContainer: @unchecked Sendable {
             model: modelBox.value, policy: policy, strategy: strategy
         )
         NovaMLXLog.info("[TIE] applyTierPolicyToModel: strategy=\(strategy.rawValue), \(result.experts) SwitchLinear + \(result.linears) Linear registered")
+        await loadTierShardParameters(policy: policy)
+    }
+
+    /// TIE hooks fill Linear and SwitchLinear modules from the shards as they fire.
+    /// Everything else a layer shard holds has no hook and would stay at its random
+    /// init: Ling's KDA conv kernels and the absorbed MLA `embed_q` / `unembed_out`
+    /// (MultiLinear). Load those once, resident — they are small (tens of MB for
+    /// the whole model) next to the experts they sit beside in the shards.
+    private func loadTierShardParameters(policy: TieredOffloadPolicy) async {
+        guard let mlxContainer, let entries = policy.manifest.layers, !entries.isEmpty else { return }
+        let loaded = await mlxContainer.perform { context -> Int in
+            guard let model = context.model as? Module else { return 0 }
+            var hooked: Set<String> = []
+            for (path, module) in model.leafModules().flattened() where module is Linear || module is SwitchLinear {
+                hooked.insert(path)
+            }
+            var parameters: [String: MLXArray] = [:]
+            var files = 0
+            for entry in entries {
+                guard let tensors = try? policy.weightManager.readLayer(layer: entry.layer) else { continue }
+                files += 1
+                for (name, tensor) in tensors {
+                    // `module.weight` etc. belongs to a hooked Linear; anything else
+                    // (conv kernel, MultiLinear array, bare A_log / dt_bias) is set
+                    // under its own name.
+                    let path: String
+                    if let dot = name.lastIndex(of: "."),
+                       [".weight", ".bias", ".scales", ".biases"].contains(String(name[dot...]))
+                    {
+                        path = String(name[..<dot])
+                    } else {
+                        path = name
+                    }
+                    if hooked.contains(path) { continue }
+                    parameters[name] = tensor
+                }
+            }
+            guard !parameters.isEmpty else { return 0 }
+            model.update(parameters: ModuleParameters.unflattened(parameters))
+            MLX.eval(parameters.values)
+            return parameters.count
+        }
+        if loaded > 0 {
+            NovaMLXLog.info("[TIE] loaded \(loaded) non-Linear shard tensors (conv kernels, absorbed projections) resident")
+        }
     }
 
     public func unload() {
@@ -1141,8 +1191,12 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
         // decode segments. Skipped for VLMs (they need prepare(input:)), for
         // tiered/streamed models (a warm-up would pull every shard in), and with
         // NOVAMLX_SKIP_WARMUP=1.
+        // Also skipped for a TIE (tier-manifest.json) model: its shard modules hold
+        // an unevaluated random quantized init until the hooks fill them from
+        // the shards, and a forward would materialize tens of GB of it.
         if container.config.modelType != .vlm,
            ProcessInfo.processInfo.environment["NOVAMLX_SKIP_WARMUP"] == nil,
+           !TierManifestLoader.isTiered(url),
            TierHooks.linearHook == nil, TierHooks.switchLinearHook == nil,
            TierHooks.linearSyncHook == nil, TierHooks.switchLinearSyncHook == nil
         {

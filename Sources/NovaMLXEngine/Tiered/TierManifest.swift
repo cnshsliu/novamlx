@@ -37,9 +37,24 @@ public struct TierManifest: Codable, Sendable {
     public let experts: [ExpertEntry]
     /// Per-layer shard entries (dense strategy). Empty for pure MoE.
     public let layers: [LayerEntry]?
+    /// Affine quantization of the expert/shard tensors when the checkpoint's
+    /// config.json carries no `quantization` block (a pre-quantized pack such as
+    /// Ling-3.2-air). Inferred from the stacked expert shapes by the converter;
+    /// nil means "use the config" or "not quantized".
+    public let quantization: QuantizationInfo?
+
+    /// `bits`-bit affine quantization with `groupSize` inputs per scale.
+    public struct QuantizationInfo: Codable, Sendable, Equatable {
+        public let bits: Int
+        public let groupSize: Int
+        public init(bits: Int, groupSize: Int) {
+            self.bits = bits
+            self.groupSize = groupSize
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
-        case version, converter, layout, strategy, experts, layers
+        case version, converter, layout, strategy, experts, layers, quantization
         case sourceModel = "source_model"
         case architecture
         case tier0File = "tier0_file"
@@ -64,6 +79,7 @@ public struct TierManifest: Codable, Sendable {
         self.expertCount = try c.decode(Int.self, forKey: .expertCount)
         self.experts = try c.decode([ExpertEntry].self, forKey: .experts)
         self.layers = try c.decodeIfPresent([LayerEntry].self, forKey: .layers)
+        self.quantization = try c.decodeIfPresent(QuantizationInfo.self, forKey: .quantization)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -80,6 +96,7 @@ public struct TierManifest: Codable, Sendable {
         try c.encode(expertCount, forKey: .expertCount)
         try c.encode(experts, forKey: .experts)
         try c.encodeIfPresent(layers, forKey: .layers)
+        try c.encodeIfPresent(quantization, forKey: .quantization)
     }
 
     public struct ExpertEntry: Codable, Sendable {
@@ -124,8 +141,10 @@ public struct TierManifest: Codable, Sendable {
         version: Int, converter: String, sourceModel: String, architecture: String,
         layout: String, strategy: TierStrategy, tier0File: String,
         tier0TensorCount: Int, tier0Bytes: Int64,
-        expertCount: Int, experts: [ExpertEntry], layers: [LayerEntry]?
+        expertCount: Int, experts: [ExpertEntry], layers: [LayerEntry]?,
+        quantization: QuantizationInfo? = nil
     ) {
+        self.quantization = quantization
         self.version = version
         self.converter = converter
         self.sourceModel = sourceModel
