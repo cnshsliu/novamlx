@@ -52,6 +52,47 @@ struct TIEDecodePerfTests {
                      Double(MLX.Memory.activeMemory) / 1e9,
                      Double(policy?.weightManager.tier1BudgetBytes ?? 0) / 1e9))
 
+        // NOVA_TIE_LAYER_PROBE=1: run each decoder layer both ways on the same
+        // input -- the hooked eager call vs the piece body (explicit KDA states)
+        // -- and report the first layer whose outputs differ.
+        if ProcessInfo.processInfo.environment["NOVA_TIE_LAYER_PROBE"] == "1" {
+            try await container.perform { context, _ in
+                guard let model = context as? BailingMoeV3Model else { return }
+                let inner = model.model
+                let prompt = MLXArray([Int32(11), Int32(22), Int32(33)]).reshaped([1, 3])
+                let cacheE = try! model.newCache(parameters: nil)
+                let cacheP = try! model.newCache(parameters: nil)
+                // Warm both caches with the same prefill through the eager path.
+                _ = inner(prompt, cache: cacheE)
+                _ = inner(prompt, cache: cacheP)
+                MLX.eval(cacheE.flatMap { $0.state }, cacheP.flatMap { $0.state })
+                var hE = MLXRandom.normal([1, 1, 2560]).asType(.bfloat16)
+                var hP = hE
+                MLX.eval(hE)
+                for i in 0..<inner.layers.count {
+                    let layer = inner.layers[i]
+                    hE = layer(hE, cache: cacheE[i])
+                    if layer.isLinear {
+                        let mc = cacheP[i] as! MambaCache
+                        let (h2, c2, r2) = layer.linearLayerBody(x: hP, convState: mc[0]!, recState: mc[1]!)
+                        hP = h2
+                        mc[0] = c2; mc[1] = r2; mc.advance(1)
+                    } else {
+                        let (q, qPe, kPe, kv, g) = layer.attentionPreBody(hP)
+                        let attn = inner.attentionCacheStepForProbe(layer: i, queries: q, qPe: qPe, kPe: kPe, kvLatent: kv, cache: cacheP[i])
+                        hP = layer.attentionPostBody(x: hP, attn: attn, gate: g)
+                    }
+                    let d = (hE.asType(.float32) - hP.asType(.float32)).abs().max()
+                    MLX.eval(hE, hP, d)
+                    let dv = d.item(Float.self)
+                    if dv > 0.02 || i < 3 {
+                        print(String(format: "TIE-LAYER %2d %@ resident=%d: max |diff| %.4f (scale %.2f)", i, layer.isLinear ? "KDA" : "MLA", layer.hasMoE ? 1 : 0, dv, hE.abs().max().item(Float.self)))
+                    }
+                    if dv > 1 { print("TIE-LAYER diverged at \(i)"); break }
+                }
+            }
+            return
+        }
         // NOVA_TIE_MICRO=1: one-layer micro-benchmarks behind the tiered decode.
         // What they showed (M4 Max, 2026-12): the expert stack is ~0.03 ms, one
         // gather over a stacked [8, ...] table ~0.2 ms, a pure readback ~0.12 ms,
@@ -108,6 +149,21 @@ struct TIEDecodePerfTests {
                     print("TIE-MICRO hooked path vs applyWithWeights: max |diff| = \(diff.item(Float.self))")
                 }
 
+                // Global-index gather on the full [512, ...] table vs local-index
+                // gather on the stacked subset: same experts, same routes.
+                do {
+                    let wm = projections.gate.policy.weightManager
+                    let table = try! wm.readLayerStacked(layer: 3)
+                    let gp = gl.switchMLP.gateProj as! QuantizedSwitchLinear
+                    let key = "model.layers.3.switch_mlp.gate_proj"
+                    let w = table[key + ".weight"]!, sc = table[key + ".scales"]!, bi = table[key + ".biases"]!
+                    MLX.eval(w, sc, bi)
+                    let global = MLX.gatherQuantizedMM(x, w, scales: sc, biases: bi, rhsIndices: idx, transpose: true, groupSize: gp.groupSize, bits: gp.bits, mode: gp.mode, sortedIndices: false)
+                    let local = bailingV3TierGather(x, gl.switchMLP.gateProj, a[0], a[1], a[2], a[9])
+                    let d = (global.asType(.float32) - local.asType(.float32)).abs().max()
+                    MLX.eval(global, local, d)
+                    print("TIE-MICRO full-table global gather vs stacked local gather: max |diff| = \(d.item(Float.self)), scale \(global.abs().max().item(Float.self))")
+                }
                 time("stack 8 experts x3") { MLX.stacked([a[0]][0...], axis: 0) }
                 time("gatherQMM stacked (held)") {
                     bailingV3TierGather(x, gl.switchMLP.gateProj, a[0], a[1], a[2], a[9])
@@ -176,9 +232,13 @@ struct TIEDecodePerfTests {
             }
             return
         }
+        // NOVA_TIE_PROMPT=<file> replaces the prompt (routing predictability is
+        // text-dependent, so the window analysis samples more than one text).
+        let prompt = ProcessInfo.processInfo.environment["NOVA_TIE_PROMPT"]
+            .flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }
+            ?? "Write a detailed essay about why lighthouses were built where they were, covering trade routes, weather, and the lives of their keepers."
         let ids = try tokenizer.applyChatTemplate(
-            messages: [["role": "user",
-                        "content": "Write a detailed essay about why lighthouses were built where they were, covering trade routes, weather, and the lives of their keepers."]],
+            messages: [["role": "user", "content": prompt]],
             tools: nil, additionalContext: ["enable_thinking": false])
         try await container.perform { context in
             guard let model = context.model as? LanguageModel else {

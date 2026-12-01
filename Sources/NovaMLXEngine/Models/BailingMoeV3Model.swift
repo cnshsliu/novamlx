@@ -862,7 +862,7 @@ public final class BailingMoeV3Inner: Module {
     /// TIE (expert-streamed) decode: the same layers cut at every MoE router so
     /// the routed experts' stacked weights enter the compiled function as
     /// arguments. nil when a layer shape the schedule cannot express appears.
-    private let tierPieces: [TierDecodePiece]?
+    private var tierPieces: [TierDecodePiece]?
     private var tierCompiled: CompiledDecodeSegmentCache?
     private var tierProjections: [Int: TierExpertResolver.Projections]?
     private let tierLock = NSLock()
@@ -893,7 +893,7 @@ public final class BailingMoeV3Inner: Module {
         let segments = CompiledDecodeSegment.schedule(linearLayers: layers.map(\.isLinear))
         decodeSegments = segments
         compiledSegments = CompiledDecodeSegmentCache(count: segments.count)
-        tierPieces = Self.tierSchedule(layers: layers, segments: segments)
+        tierPieces = nil  // built on first tiered decode, once residency is known
         tierProjections = nil
         tierCompiled = nil
         useCompiledDecode = ProcessInfo.processInfo.environment["NOVAMLX_BAILINGV3_EAGER"] == nil
@@ -1049,6 +1049,8 @@ public final class BailingMoeV3Inner: Module {
     private enum TierDecodePiece {
         /// MLA layer's post-attention part up to its router: `[x, attn, gate] -> [h, normed, idx, w]`.
         case postPre(Int)
+        /// MLA layer with resident experts: its whole post-attention part, no readback.
+        case postFull(Int)
         enum Terminal {
             /// A KDA layer with a MoE MLP, ending right after its router.
             case router(Int)
@@ -1065,19 +1067,23 @@ public final class BailingMoeV3Inner: Module {
     /// Cut every segment of the plain schedule at its MoE routers. nil when an
     /// MLA layer has a dense MLP (no router to split on; Ling never does).
     private static func tierSchedule(
-        layers: [BailingV3DecoderLayer], segments: [CompiledDecodeSegment]
+        layers: [BailingV3DecoderLayer], segments: [CompiledDecodeSegment], resident: Set<Int>
     ) -> [TierDecodePiece]? {
         var pieces: [TierDecodePiece] = []
         for segment in segments {
             var moeFirst: Int? = nil
             if let post = segment.attentionPostLayer {
                 guard layers[post].hasMoE else { return nil }
-                pieces.append(.postPre(post))
-                moeFirst = post
+                if resident.contains(post) {
+                    pieces.append(.postFull(post))
+                } else {
+                    pieces.append(.postPre(post))
+                    moeFirst = post
+                }
             }
             var dense: [Int] = []
             for layerIndex in segment.linearLayers {
-                if layers[layerIndex].hasMoE {
+                if layers[layerIndex].hasMoE && !resident.contains(layerIndex) {
                     pieces.append(.run(moeFirst: moeFirst, linear: dense + [layerIndex], terminal: .router(layerIndex)))
                     moeFirst = layerIndex
                     dense = []
@@ -1103,14 +1109,13 @@ public final class BailingMoeV3Inner: Module {
     private func callTierPiece(
         _ compiled: CompiledDecodeSegmentCache, at index: Int, arguments: [MLXArray]
     ) -> [MLXArray] {
-        let linearHook = TierHooks.linearSyncHook
-        let switchHook = TierHooks.switchLinearSyncHook
-        TierHooks.linearSyncHook = nil
-        TierHooks.switchLinearSyncHook = nil
-        defer {
-            TierHooks.linearSyncHook = linearHook
-            TierHooks.switchLinearSyncHook = switchHook
-        }
+        // Hooks stay on while a piece is first traced: an evicted dense Linear
+        // must reload its weight, or the trace captures zeros. Only the prefetch
+        // tasks are suppressed (they would load shards on other threads during
+        // the trace). Pieces never call a streamed SwitchLinear, so no hook
+        // reads indices back inside the trace.
+        TierHookInstallator.prefetchSuppressed = true
+        defer { TierHookInstallator.prefetchSuppressed = false }
         return compiled.call(at: index, arguments: arguments) { [unowned self] arguments in
             self.tierPieceBody(at: index, arguments)
         }
@@ -1119,6 +1124,7 @@ public final class BailingMoeV3Inner: Module {
     private static func describe(_ piece: TierDecodePiece) -> String {
         switch piece {
         case .postPre(let l): return "postPre(\(l))"
+        case .postFull(let l): return "postFull(\(l))"
         case .run(let moeFirst, let linear, let terminal):
             var s = "run(moeFirst: \(moeFirst.map(String.init) ?? "nil"), linear: \(linear), "
             switch terminal {
@@ -1136,6 +1142,8 @@ public final class BailingMoeV3Inner: Module {
             let (h, normed, idx, w) = layers[layer].tierAttentionPostPre(
                 x: arguments[0], attn: arguments[1], gate: arguments[2])
             return [h, normed, idx, w]
+        case .postFull(let layer):
+            return [layers[layer].attentionPostBody(x: arguments[0], attn: arguments[1], gate: arguments[2])]
 
         case .run(let moeFirst, let linear, let terminal):
             var h = arguments[0]
@@ -1168,7 +1176,9 @@ public final class BailingMoeV3Inner: Module {
                 return states
             case .mlaPre(let layer):
                 let (q, qPe, kPe, kv, g) = layers[layer].attentionPreBody(h)
-                return [q, qPe, kPe, kv, g] + states
+                // The hidden state goes first: the MLA post body in the next
+                // piece needs it as its residual input.
+                return [h] + states + [q, qPe, kPe, kv, g]
             case .end:
                 if index == tierPieces!.count - 1 { h = norm(h) }
                 return [h] + states
@@ -1206,7 +1216,7 @@ public final class BailingMoeV3Inner: Module {
     /// MoE layer. Returns nil (caller falls back to the eager hooked path)
     /// when the caches or a layer's projections do not fit.
     private func decodeStepTiered(_ inputs: MLXArray, _ cache: [KVCache]) -> MLXArray? {
-        guard let pieces = tierPieces, useCompiledDecode else { return nil }
+        guard useCompiledDecode else { return nil }
         // Opt-in: one readback per MoE layer costs a GPU idle gap per layer, and
         // the GPU drops its clock in that gap (measured 2-5x on the next piece),
         // so on a single sequence this is not faster than the eager hooked path.
@@ -1238,8 +1248,18 @@ public final class BailingMoeV3Inner: Module {
 
         tierLock.lock()
         if tierProjections == nil {
+            guard let wm = layers.first(where: \.hasMoE)?.tierProjections?.gate.policy.weightManager else {
+                tierLock.unlock()
+                return nil
+            }
+            let resident = wm.residentMoELayers()
+            tierPieces = Self.tierSchedule(layers: layers, segments: decodeSegments, resident: resident)
+            guard tierPieces != nil else {
+                tierLock.unlock()
+                return nil
+            }
             var projections: [Int: TierExpertResolver.Projections] = [:]
-            for (index, layer) in layers.enumerated() where layer.hasMoE {
+            for (index, layer) in layers.enumerated() where layer.hasMoE && !resident.contains(index) {
                 guard let p = layer.tierProjections else {
                     tierLock.unlock()
                     return nil
@@ -1258,14 +1278,15 @@ public final class BailingMoeV3Inner: Module {
                 }
             }
             tierProjections = projections
-            tierCompiled = CompiledDecodeSegmentCache(count: pieces.count)
-            NovaMLXLog.info("[TIE] tiered decode: \(pieces.count) compiled pieces, \(projections.count) MoE routers")
+            tierCompiled = CompiledDecodeSegmentCache(count: tierPieces!.count)
+            NovaMLXLog.info("[TIE] tiered decode: \(tierPieces!.count) compiled pieces, \(projections.count) MoE routers, \(resident.count) resident layers")
         }
         guard let compiled = tierCompiled, tierProjections != nil else {
             tierLock.unlock()
             return nil
         }
         tierLock.unlock()
+        guard let pieces = tierPieces else { return nil }
 
         var carry = embedded
         var pendingAttention: [MLXArray] = []
@@ -1329,6 +1350,12 @@ public final class BailingMoeV3Inner: Module {
                 nextMoe = resolved
                 pendingAttention = []
 
+            case .postFull:
+                guard pendingAttention.count == 2 else { return stepFail("postFull without attention") }
+                let out = callPiece(index, [carry, pendingAttention[0], pendingAttention[1]])
+                carry = out[0]
+                pendingAttention = []
+
             case .run(let moeFirst, let linear, let terminal):
                 var arguments = [carry]
                 if let moeLayer = moeFirst {
@@ -1355,12 +1382,14 @@ public final class BailingMoeV3Inner: Module {
                     stateOffset = 4
                 case .mlaPre(let layer):
                     let t = DispatchTime.now()
+                    carry = out[0]
+                    let o = 1 + 2 * linear.count
                     let attention = attentionCacheStep(
-                        layer: layer, queries: out[0], qPe: out[1], kPe: out[2], kvLatent: out[3],
+                        layer: layer, queries: out[o], qPe: out[o + 1], kPe: out[o + 2], kvLatent: out[o + 3],
                         cache: cache[layer])
-                    pendingAttention = [attention, out[4]]
+                    pendingAttention = [attention, out[o + 4]]
                     if tracing { attentionNs &+= DispatchTime.now().uptimeNanoseconds - t.uptimeNanoseconds }
-                    stateOffset = 5
+                    stateOffset = 1
                 case .end:
                     carry = out[0]
                     stateOffset = 1
@@ -1390,6 +1419,13 @@ public final class BailingMoeV3Inner: Module {
             if tracing { NovaMLXLog.warning("[TIE-TRACE] tiered step fell back: \(reason)") }
             return nil
         }
+    }
+
+    /// Test probe: the eager attention boundary, exposed for the layer probe.
+    func attentionCacheStepForProbe(
+        layer: Int, queries: MLXArray, qPe: MLXArray, kPe: MLXArray, kvLatent: MLXArray, cache: KVCache
+    ) -> MLXArray {
+        attentionCacheStep(layer: layer, queries: queries, qPe: qPe, kPe: kPe, kvLatent: kvLatent, cache: cache)
     }
 
     /// RoPE, KV growth and SDPA are the dynamic boundary between two compiled segments.

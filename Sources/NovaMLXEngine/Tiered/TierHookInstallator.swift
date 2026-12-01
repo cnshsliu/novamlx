@@ -109,7 +109,9 @@ public enum TierHookInstallator {
                 }
                 let shape = linear.weight.shape
                 let bytes = Int64(shape.reduce(1, *) * linear.weight.dtype.size)
-                TierContextStore.shared.markLoaded(id, bytes: bytes) { [weak linear] in
+                TierContextStore.shared.markLoaded(
+                    id, bytes: bytes, pinned: ctx.policy.weightManager.isLayerResident(ctx.layerIdx)
+                ) { [weak linear] in
                     linear?.weight = MLXArray.zeros(shape)
                 }
                 Self.prefetchAhead(ctx: ctx, expertIDs: [])
@@ -123,7 +125,7 @@ public enum TierHookInstallator {
             guard ctx.layerIdx >= 0 else { return }
             guard let sw = instance as? SwitchLinear else { return }
 
-            if ctx.policy.perExpertStreaming {
+            if ctx.policy.perExpertStreaming, !ctx.policy.weightManager.isLayerResident(ctx.layerIdx) {
                 Self.applyPerExpertStreaming(id: id, ctx: ctx, sw: sw, indices: indices)
                 return
             }
@@ -134,20 +136,26 @@ public enum TierHookInstallator {
                 return
             }
             do {
+                // Whole table: dense models and resident MoE layers. Shard keys
+                // may spell the module path differently (`layers.2.switch_mlp`
+                // for `layers.2.mlp.switch_mlp`), so match by projection suffix.
                 let tensors = try ctx.policy.weightManager.readLayerStacked(layer: ctx.layerIdx)
-                let weightKey = ctx.path + ".weight"
-                if let weight = tensors[weightKey] { sw.weight = weight }
-                let biasKey = ctx.path + ".bias"
-                if let bias = tensors[biasKey] { sw.bias = bias }
+                let projection = ctx.path.split(separator: ".").last.map(String.init) ?? ""
+                func find(_ suffix: String) -> MLXArray? {
+                    if let v = tensors[ctx.path + suffix] { return v }
+                    return tensors.first { $0.key.hasSuffix(".\(projection)\(suffix)") }?.value
+                }
+                if let weight = find(".weight") { sw.weight = weight }
+                if let bias = find(".bias") { sw.bias = bias }
                 if let q = sw as? QuantizedSwitchLinear {
-                    let scalesKey = ctx.path + ".scales"
-                    if let scales = tensors[scalesKey] { q.scales = scales }
-                    let qBiasesKey = ctx.path + ".biases"
-                    if let qBiases = tensors[qBiasesKey] { q.biases = qBiases }
+                    if let scales = find(".scales") { q.scales = scales }
+                    if let qBiases = find(".biases") { q.biases = qBiases }
                 }
                 let shape = sw.weight.shape
                 let bytes = Int64(shape.reduce(1, *) * sw.weight.dtype.size)
-                TierContextStore.shared.markLoaded(id, bytes: bytes) { [weak sw] in
+                TierContextStore.shared.markLoaded(
+                    id, bytes: bytes, pinned: ctx.policy.weightManager.isLayerResident(ctx.layerIdx)
+                ) { [weak sw] in
                     sw?.weight = MLXArray.zeros(shape)
                 }
                 Self.prefetchAhead(ctx: ctx, expertIDs: [])
@@ -178,6 +186,7 @@ public enum TierHookInstallator {
         } else {
             let t0 = DispatchTime.now()
             let raw = materializeIndices(indices)
+            if routeLogURL != nil && indices.size == 8 { logRoutes(layer: ctx.layerIdx, raw: raw) }
             if traceEnabled {
                 trace.indicesS += elapsed(t0)
                 // Second readback with nothing pending = pure round-trip cost;
@@ -310,9 +319,12 @@ public enum TierHookInstallator {
     /// Overlap next-layer I/O with this layer's GEMM. Same expert IDs are a
     /// cheap heuristic (MoE layers are correlated); heat-map top-k fills gaps.
     private static let prefetchDisabled = ProcessInfo.processInfo.environment["NOVAMLX_TIE_NOPREFETCH"] == "1"
+    /// Set while a compiled piece is being traced: prefetch tasks would load
+    /// shards on other threads during the trace.
+    public nonisolated(unsafe) static var prefetchSuppressed = false
 
     private static func prefetchAhead(ctx: TierHookContext, expertIDs: [Int]) {
-        guard !prefetchDisabled else { return }
+        guard !prefetchDisabled, !prefetchSuppressed else { return }
         let wm = ctx.policy.weightManager
         let current = ctx.layerIdx
         guard current >= 0 else { return }
@@ -321,6 +333,7 @@ public enum TierHookInstallator {
         if maxLayer >= 0 && next > maxLayer { next = 0 }
         wm.markHotLayers([current, next])
 
+        if wm.isLayerResident(current) { return }
         if ctx.policy.perExpertStreaming || ctx.shardKind == .expert {
             var ids = expertIDs
             if ids.count > 16 {
@@ -340,6 +353,33 @@ public enum TierHookInstallator {
 
     private static func elapsed(_ t0: DispatchTime) -> Double {
         Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1e9
+    }
+
+    /// NOVAMLX_TIE_ROUTES=<file>: append every layer's raw route list per token
+    /// ("token layer id id ..."), for offline analysis of how predictable the
+    /// routing is (window coverage for the predict-and-verify decode).
+    private static let routeLogURL = ProcessInfo.processInfo.environment["NOVAMLX_TIE_ROUTES"].map {
+        URL(fileURLWithPath: $0)
+    }
+    private static let routeLogLock = NSLock()
+    private nonisolated(unsafe) static var routeLogToken = 0
+    private nonisolated(unsafe) static var routeLogLastLayer = -1
+    private nonisolated(unsafe) static var routeLogHandle: FileHandle?
+
+    private static func logRoutes(layer: Int, raw: [Int]) {
+        guard let url = routeLogURL else { return }
+        routeLogLock.lock(); defer { routeLogLock.unlock() }
+        if routeLogHandle == nil {
+            if FileManager.default.fileExists(atPath: url.path) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            routeLogHandle = try? FileHandle(forWritingTo: url)
+        }
+        if layer < routeLogLastLayer { routeLogToken += 1 }
+        routeLogLastLayer = layer
+        let line = "\(routeLogToken) \(layer) " + raw.map(String.init).joined(separator: " ") + "\n"
+        routeLogHandle?.write(Data(line.utf8))
     }
 
     private static func materializeIndices(_ indices: MLXArray) -> [Int] {

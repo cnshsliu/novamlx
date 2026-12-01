@@ -30,6 +30,9 @@ public final class TierContextStore: @unchecked Sendable {
         let bytes: Int64
         let loadedAt: Date
         var lastAccess: Date
+        /// Resident-layer weights: a compiled piece captures them, so they must
+        /// never be zeroed under memory pressure.
+        let pinned: Bool
     }
     private var loadedEntries: [ObjectIdentifier: LoadedEntry] = [:]
 
@@ -54,11 +57,14 @@ public final class TierContextStore: @unchecked Sendable {
 
     /// Mark instance as loaded + register a reset closure that zeros its weight.
     /// Called by sync hook after SSD read. The closure captures the module weakly.
-    public func markLoaded(_ id: ObjectIdentifier, bytes: Int64 = 0, reset: @escaping () -> Void = {}) {
+    public func markLoaded(
+        _ id: ObjectIdentifier, bytes: Int64 = 0, pinned: Bool = false,
+        reset: @escaping () -> Void = {}
+    ) {
         lock.lock(); defer { lock.unlock() }
         let now = Date()
         loadedEntries[id] = LoadedEntry(
-            reset: reset, bytes: bytes, loadedAt: now, lastAccess: now
+            reset: reset, bytes: bytes, loadedAt: now, lastAccess: now, pinned: pinned
         )
     }
 
@@ -136,8 +142,9 @@ public final class TierContextStore: @unchecked Sendable {
         lock.lock()
         while loadedBytesUnlocked > byteBudget && !loadedEntries.isEmpty {
             let candidates = loadedEntries.filter { entry in
-                minIdleSeconds <= 0
-                    || now.timeIntervalSince(entry.value.lastAccess) >= minIdleSeconds
+                !entry.value.pinned
+                    && (minIdleSeconds <= 0
+                        || now.timeIntervalSince(entry.value.lastAccess) >= minIdleSeconds)
             }
             guard let oldest = candidates.min(by: { $0.value.lastAccess < $1.value.lastAccess }) else {
                 break

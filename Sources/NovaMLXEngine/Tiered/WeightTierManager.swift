@@ -117,6 +117,23 @@ public final class WeightTierManager: @unchecked Sendable {
     /// files by basename (e.g. "layer.L00.safetensors"); we prefix internally.
     private static let shardsSubdir = "tie-shards"
 
+    /// MoE layers whose whole expert table stays resident (`NOVAMLX_TIE_RESIDENT_LAYERS=N`,
+    /// evenly spread over the MoE layers). Those layers skip per-expert streaming:
+    /// no route readback, and the tiered compiled decode captures their table as
+    /// a constant. Each costs one layer's expert bytes (~1.6 GB for Ling) on top
+    /// of the tier-1 budget; readbacks per token drop to the streamed layers.
+    private var residentLayers: Set<Int> = []
+
+    public func residentMoELayers() -> Set<Int> {
+        lock.lock(); defer { lock.unlock() }
+        return residentLayers
+    }
+
+    public func isLayerResident(_ layer: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return residentLayers.contains(layer)
+    }
+
     public init() {}
 
     public func bind(modelDir: URL, manifest: TierManifest) async throws {
@@ -165,6 +182,7 @@ public final class WeightTierManager: @unchecked Sendable {
         }
 
         // NSLock is not async-safe; wrap the mutation in a sync helper.
+        let resident = Self.pickResidentLayers(manifest: manifest)
         Self.syncLock(self.lock) {
             self.modelDir = modelDir
             self.manifest = manifest
@@ -172,12 +190,34 @@ public final class WeightTierManager: @unchecked Sendable {
             self.expertFileURLs = newExpertURLs
             self.layerFileURLs = newLayerURLs
             self.movedShardFiles = movedFiles
+            self.residentLayers = resident
         }
         NovaMLXLog.info("[TIE] bound \(modelDir.lastPathComponent): layout=\(manifest.layout), tier0=\(manifest.tier0Bytes / 1_048_576)MB, experts=\(manifest.expertCount), layers=\(manifest.layers?.count ?? 0), tier1Budget=\(tier1BudgetBytes / 1_048_576)MB")
     }
 
+    /// Pick N MoE layers, evenly spread, to keep fully resident.
+    private static func pickResidentLayers(manifest: TierManifest) -> Set<Int> {
+        if let list = ProcessInfo.processInfo.environment["NOVAMLX_TIE_RESIDENT_SET"] {
+            let picked = Set(list.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+            NovaMLXLog.info("[TIE] resident MoE layers (explicit): \(picked.sorted())")
+            return picked
+        }
+        let n = ProcessInfo.processInfo.environment["NOVAMLX_TIE_RESIDENT_LAYERS"].flatMap(Int.init) ?? 0
+        guard n > 0 else { return [] }
+        let layers = Set(manifest.experts.map(\.layer)).sorted()
+        guard !layers.isEmpty else { return [] }
+        let count = min(n, layers.count)
+        var picked: Set<Int> = []
+        for i in 0..<count {
+            picked.insert(layers[(i * layers.count) / count])
+        }
+        NovaMLXLog.info("[TIE] resident MoE layers: \(picked.sorted()) (\(count)/\(layers.count))")
+        return picked
+    }
+
     public func unbind() {
         lock.lock(); defer { lock.unlock() }
+        residentLayers.removeAll()
         // Restore shard files from tie-shards/ back to modelDir
         if let modelDir = modelDir {
             for dst in movedShardFiles {
