@@ -135,6 +135,7 @@ public final class BatchScheduler: @unchecked Sendable {
         }
 
         var firstTokenText = ""
+        let prefillStart = Date()
         for await gen in stream {
             switch gen {
             case .chunk(let text): firstTokenText = text
@@ -143,6 +144,10 @@ public final class BatchScheduler: @unchecked Sendable {
             case .rejectedToolCall: break
             }
         }
+        NovaMLXLog.info(
+            "[Batch] prefill \(promptTokenCount) tok in \(String(format: "%.0f", Date().timeIntervalSince(prefillStart) * 1000))ms "
+                + "[\(req.request.model)]"
+        )
 
         guard let caches = cachesBox.value else {
             throw NovaMLXError.inferenceFailed("Prefill produced no cache")

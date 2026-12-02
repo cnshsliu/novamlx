@@ -1118,6 +1118,42 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
         } // end if !skipMemoryGate
         // --- End pre-load memory gate ---
 
+        // Acquire the wired reservation BEFORE the weights materialize. Safetensors
+        // arrays allocate their buffers when first evaluated (during loadContainer /
+        // warm-up); MLX wires allocations made while the wired limit is elevated.
+        // Acquiring it after load (as before) left the weights in pageable memory:
+        // under pressure from other processes the OS evicted them and the first
+        // request after idle re-read the whole pack from SSD (a 73 GB Ling pack took
+        // ~145 s, timing out clients). The post-load block below reconciles the size.
+        var preLoadWiredTicket: WiredMemoryTicket?
+        if !TierManifestLoader.isTiered(url) {
+            let estBytes = Self.estimateModelWeightSize(at: url).map { Int($0) } ?? 0
+            let alreadyReserved = pool.reservedWiredBytes
+            let availableMem = Self.getAvailablePhysicalMemory()
+            let recommended = GPU.maxRecommendedWorkingSetBytes().map { Int($0) }
+            if estBytes > 0 {
+                switch WiredReservationPlanner.decide(
+                    thisModelBytes: estBytes,
+                    alreadyReservedBytes: alreadyReserved,
+                    availablePhysicalBytes: availableMem,
+                    recommendedWorkingSetBytes: recommended
+                ) {
+                case .reserve(let bytes):
+                    let ticket = wiredPolicy.ticket(size: bytes, kind: MLX.WiredMemoryTicketKind.reservation)
+                    if await Self.startWiredReservation(ticket) {
+                        preLoadWiredTicket = ticket
+                        NovaMLXLog.info(
+                            "[Engine] Wired reservation acquired pre-load: \(bytes / 1_048_576)MB for \(config.identifier.displayName) (weights will allocate wired)"
+                        )
+                    } else {
+                        _ = await ticket.end()
+                    }
+                case .skip:
+                    break
+                }
+            }
+        }
+
         progress?(.loadingWeights)
         let activeBeforeLoad = MLX.Memory.activeMemory
 
@@ -1133,16 +1169,21 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
             throw NovaMLXError.apiError("Image models should be loaded via ImageGenerationService, not MLXEngine. Model: \(config.identifier.id)")
         }
         let mlxContainer: MLXLMCommon.ModelContainer
-        if isVLM {
-            mlxContainer = try await VLMModelFactory.shared.loadContainer(
-                from: url,
-                using: Self.tokenizerLoader
-            )
-        } else {
-            mlxContainer = try await LLMModelFactory.shared.loadContainer(
-                from: url,
-                using: Self.tokenizerLoader
-            )
+        do {
+            if isVLM {
+                mlxContainer = try await VLMModelFactory.shared.loadContainer(
+                    from: url,
+                    using: Self.tokenizerLoader
+                )
+            } else {
+                mlxContainer = try await LLMModelFactory.shared.loadContainer(
+                    from: url,
+                    using: Self.tokenizerLoader
+                )
+            }
+        } catch {
+            if let ticket = preLoadWiredTicket { _ = await ticket.end() }
+            throw error
         }
 
         let mlxTokenizer = await mlxContainer.tokenizer
@@ -1371,31 +1412,53 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
         NovaMLXLog.info(
             "[Engine] Wired reservation plan for \(config.identifier.displayName): thisModel=\(thisModelBytes / 1_048_576)MB alreadyReserved=\(alreadyReserved / 1_048_576)MB available=\(availableMem / 1_048_576)MB cap=\((recommended ?? 0) / 1_048_576)MB"
         )
-        switch WiredReservationPlanner.decide(
-            thisModelBytes: thisModelBytes,
-            alreadyReservedBytes: alreadyReserved,
-            availablePhysicalBytes: availableMem,
-            recommendedWorkingSetBytes: recommended
-        ) {
-        case .skip(let reason):
+        if let preLoad = preLoadWiredTicket {
+            // Weights already allocated wired under the pre-load limit. Reconcile the
+            // reservation to the measured size (top up if the estimate was low);
+            // lowering the limit never unwires buffers that are already wired.
+            var ticket = preLoad
+            if thisModelBytes > preLoad.size {
+                _ = await preLoad.end()
+                let bigger = wiredPolicy.ticket(size: thisModelBytes, kind: MLX.WiredMemoryTicketKind.reservation)
+                if await Self.startWiredReservation(bigger) {
+                    ticket = bigger
+                } else {
+                    _ = await bigger.end()
+                    ticket = preLoad
+                    _ = await preLoad.start()
+                }
+            }
+            container.setWiredReservation(ticket)
             NovaMLXLog.info(
-                "[Engine] Skipping wired reservation for \(config.identifier.displayName): \(reason). Model runs without wired memory guarantee."
+                "[Engine] Wired memory reservation: \(ticket.size / 1_048_576)MB for \(config.identifier.displayName) (weights wired at load)"
             )
-        case .reserve(let bytes):
-            let reservationTicket = wiredPolicy.ticket(
-                size: bytes, kind: MLX.WiredMemoryTicketKind.reservation
-            )
-            let acquired = await Self.startWiredReservation(reservationTicket)
-            if acquired {
-                container.setWiredReservation(reservationTicket)
-                NovaMLXLog.info(
-                    "[Engine] Wired memory reservation: \(bytes / 1_048_576)MB for \(config.identifier.displayName)"
-                )
-            } else {
-                _ = await reservationTicket.end()
+        } else {
+            switch WiredReservationPlanner.decide(
+                thisModelBytes: thisModelBytes,
+                alreadyReservedBytes: alreadyReserved,
+                availablePhysicalBytes: availableMem,
+                recommendedWorkingSetBytes: recommended
+            ) {
+            case .skip(let reason):
                 NovaMLXLog.warning(
-                    "[Engine] Skipping wired reservation for \(config.identifier.displayName): admission timed out. Model runs without wired memory guarantee."
+                    "[Engine] Skipping wired reservation for \(config.identifier.displayName): \(reason). Weights are pageable; the first request after idle may re-read them from SSD."
                 )
+            case .reserve(let bytes):
+                let reservationTicket = wiredPolicy.ticket(
+                    size: bytes, kind: MLX.WiredMemoryTicketKind.reservation
+                )
+                let acquired = await Self.startWiredReservation(reservationTicket)
+                if acquired {
+                    container.setWiredReservation(reservationTicket)
+                    NovaMLXLog.info(
+                        "[Engine] Wired memory reservation: \(bytes / 1_048_576)MB for \(config.identifier.displayName) (post-load; weights may already be pageable)"
+                    )
+                } else {
+                    _ = await reservationTicket.end()
+                    NovaMLXLog.warning(
+                        "[Engine] Skipping wired reservation for \(config.identifier.displayName): admission timed out. Weights are pageable."
+                    )
+                }
             }
         }
 
@@ -3733,9 +3796,23 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
         var genStopReason: String = "none"
         var collectedToolCalls: [ToolCallResult] = []
 
+        var loggedFirstToken = false
         for await generation in stream {
             switch generation {
             case .chunk(let text):
+                if !loggedFirstToken {
+                    loggedFirstToken = true
+                    // Prefill + first decode step. A cold first request after idle
+                    // can spend minutes here re-reading weight pages the OS evicted
+                    // (unwired model); this line makes that visible per request.
+                    let ttft = Date().timeIntervalSince(startTime)
+                    NovaMLXLog.info(
+                        "[Engine] first token after \(String(format: "%.2f", ttft))s "
+                            + "(prompt \(promptTokenCount) tok) [\(request.model)] "
+                            + "wired=\(container.wiredReservationTicket != nil) "
+                            + "mlxActive=\(Memory.activeMemory / 1_048_576)MB"
+                    )
+                }
                 generatedText += text
                 completionTokens += 1
             case .info(let info):
@@ -5165,9 +5242,23 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
         var finishReason: FinishReason = .stop
         var collectedToolCalls: [ToolCallResult] = []
 
+        var loggedFirstToken = false
         for await generation in stream {
             switch generation {
             case .chunk(let text):
+                if !loggedFirstToken {
+                    loggedFirstToken = true
+                    // Prefill + first decode step. A cold first request after idle
+                    // can spend minutes here re-reading weight pages the OS evicted
+                    // (unwired model); this line makes that visible per request.
+                    let ttft = Date().timeIntervalSince(startTime)
+                    NovaMLXLog.info(
+                        "[Engine] first token after \(String(format: "%.2f", ttft))s "
+                            + "(prompt \(promptTokenCount) tok) [\(request.model)] "
+                            + "wired=\(container.wiredReservationTicket != nil) "
+                            + "mlxActive=\(Memory.activeMemory / 1_048_576)MB"
+                    )
+                }
                 generatedText += text
                 completionTokens += 1
             case .info(let info):
