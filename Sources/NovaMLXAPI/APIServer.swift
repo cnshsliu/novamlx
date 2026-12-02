@@ -970,7 +970,8 @@ public final class NovaMLXAPIServer: @unchecked Sendable {
                 let loadOutcome = try await Self.ensureModelReady(
                     modelId: openAIReq.model, isStreaming: openAIReq.stream ?? false,
                     cfg: cfg, inference: inference, embeddings: embeddings,
-                    coordinator: coordinator, request: request
+                    coordinator: coordinator, request: request,
+                    modelManager: self.modelManager
                 )
 
                 // Also ensure draft model is loaded if specified (speculative decoding).
@@ -1122,7 +1123,8 @@ public final class NovaMLXAPIServer: @unchecked Sendable {
                 let anthropicLoadOutcome = try await Self.ensureModelReady(
                     modelId: anthropicReq.model, isStreaming: anthropicReq.stream ?? false,
                     cfg: cfg, inference: inference, embeddings: embeddings,
-                    coordinator: coordinator, request: request
+                    coordinator: coordinator, request: request,
+                    modelManager: self.modelManager
                 )
 
                 let anthropicClientType = ClientDetector.detect(request: request)
@@ -1307,7 +1309,8 @@ public final class NovaMLXAPIServer: @unchecked Sendable {
                 let compLoadOutcome = try await Self.ensureModelReady(
                     modelId: compReq.model, isStreaming: compReq.stream ?? false,
                     cfg: cfg, inference: inference, embeddings: embeddings,
-                    coordinator: coordinator, request: request
+                    coordinator: coordinator, request: request,
+                    modelManager: self.modelManager
                 )
 
                 let compClientType = ClientDetector.detect(request: request)
@@ -1338,7 +1341,8 @@ public final class NovaMLXAPIServer: @unchecked Sendable {
                 let embLoadOutcome = try await Self.ensureModelReady(
                     modelId: embReq.model, isStreaming: false,
                     cfg: cfg, inference: inference, embeddings: embeddings,
-                    coordinator: coordinator, request: request
+                    coordinator: coordinator, request: request,
+                    allowEmbedding: true
                 )
 
                 let texts = embReq.input.texts
@@ -2360,7 +2364,8 @@ public final class NovaMLXAPIServer: @unchecked Sendable {
                 let respLoadOutcome = try await Self.ensureModelReady(
                     modelId: req.model, isStreaming: isStreaming,
                     cfg: cfg, inference: inference, embeddings: embeddings,
-                    coordinator: coordinator, request: request
+                    coordinator: coordinator, request: request,
+                    modelManager: self.modelManager
                 )
 
                 let respClientType = ClientDetector.detect(request: request)

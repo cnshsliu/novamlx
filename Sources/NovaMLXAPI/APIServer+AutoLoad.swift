@@ -3,6 +3,7 @@ import Hummingbird
 import NovaMLXCore
 import NovaMLXEngine
 import NovaMLXInference
+import NovaMLXModelManager
 import NovaMLXUtils
 
 // MARK: - Auto-Load Helpers
@@ -25,8 +26,26 @@ extension NovaMLXAPIServer {
         inference: InferenceService,
         embeddings: EmbeddingService,
         coordinator: AutoLoadCoordinator,
-        request: Request
+        request: Request,
+        allowEmbedding: Bool = false,
+        modelManager: ModelManager? = nil
     ) async throws -> LoadOutcome {
+        // An embedding model cannot serve chat/completions (or responses /
+        // anthropic). Without this guard the fast path below saw it loaded in
+        // the EmbeddingService, returned .alreadyLoaded, and the chat path then
+        // failed in the worker with a misleading "Model not found" even though
+        // the model was loaded. Refuse clearly and point at the right endpoint.
+        // The embeddings endpoint passes allowEmbedding: true.
+        if !allowEmbedding {
+            let registeredEmbedding = modelManager?.getRecord(modelId)?.modelType == .embedding
+            let loadedAsEmbeddingOnly = embeddings.isLoaded(modelId) && !inference.isModelLoaded(modelId)
+            if registeredEmbedding || loadedAsEmbeddingOnly {
+                throw NovaMLXError.unsupportedModel(
+                    "\(modelId) is an embedding model; use POST /v1/embeddings"
+                )
+            }
+        }
+
         // Fast path: already loaded
         if inference.isModelLoaded(modelId) || embeddings.isLoaded(modelId) {
             return .alreadyLoaded
