@@ -448,7 +448,11 @@ for bundle_src in "$BUILD_BIN_DIR"/*.bundle; do
 	bundle_dst="$APP_RESOURCES/$bname"
 	# cp -R into an existing directory nests a second .bundle and leaves the
 	# old resources in place. Replace the destination so the app reads this build.
-	if [ ! -d "$bundle_dst" ] || [ "$bundle_src" -nt "$bundle_dst" ] || [ -d "$bundle_dst/$bname" ]; then
+	# A directory's mtime only moves when its direct entries change, so an edit
+	# deep inside (Contents/Resources/ChatTemplates/x.jinja) never looked newer.
+	# Compare against any file in the source bundle instead.
+	if [ ! -d "$bundle_dst" ] || [ -d "$bundle_dst/$bname" ] \
+		|| [ -n "$(find "$bundle_src" -newer "$bundle_dst" -print -quit 2>/dev/null)" ]; then
 		chmod -R u+w "$bundle_dst" 2>/dev/null || true
 		rm -rf "$bundle_dst"
 		cp -R "$bundle_src" "$APP_RESOURCES/"

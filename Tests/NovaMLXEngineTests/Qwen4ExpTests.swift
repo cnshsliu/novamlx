@@ -249,4 +249,44 @@ struct Qwen4ExpTests {
         eval(logits)
         #expect(logits.shape == [1, 2, config.vocabularySize])
     }
+
+    @Test("qwen4_moe mlx-lm layout: per-head n-gram tables, folded norms, fused inject")
+    func qwen4MoeMlxLmLayout() throws {
+        let config = try JSONDecoder().decode(Qwen4ExpTextConfiguration.self, from: tinyTextJSON)
+        let model = Qwen4ExpModel(config)
+        let hc = config.hcCount, lowrank = config.hcLowrank, hcHidden = config.hiddenSize * hc
+        let p = "model.layers.0"
+        let weights: [String: MLXArray] = [
+            "\(p).ple.ple_embedding.ngram_embedding.0.weight": MLXArray.ones([11, 32]),
+            "\(p).attn_hyper_connection.hc_norm.weight": MLXArray.ones([hcHidden]),
+            "\(p).attn_hyper_connection.input_mix_weight_down.weight":
+                MLXArray.ones([lowrank + hc, hcHidden]),
+            "\(p).linear_attn.norm.weight": MLXArray.ones([8]),
+        ]
+        let out = model.sanitize(weights: weights)
+        let lm = "language_model.model.layers.0"
+        #expect(out["\(lm).ple.ple_embedding.ngram_embedding.shards.0.weight"]?.shape == [11, 32])
+        #expect(out["\(lm).attn_hyper_connection.input_mix_weight_down.weight"]?.shape == [lowrank, hcHidden])
+        #expect(out["\(lm).attn_hyper_connection.block_inject_weight.weight"]?.shape == [hc, hcHidden])
+        #expect(out["\(lm).attn_hyper_connection.hc_norm.weight"]?.sum().item(Float.self) == 0)
+        #expect(out["\(lm).linear_attn.norm.weight"]?.sum().item(Float.self) == 8)
+
+        // The model switched to one table per head and still runs a forward pass.
+        let params = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        #expect(params["\(lm).ple.ple_embedding.ngram_embedding.shards.0.weight"]?.shape == [11, 32])
+        #expect(params["\(lm).ple.ple_embedding.ngram_embedding.shards.1.weight"] == nil)
+        let tokens = MLXArray([Int32(3), 5, 7]).reshaped([1, 3])
+        let logits = model(tokens, cache: try model.newCache(parameters: nil))
+        eval(logits)
+        #expect(logits.shape == [1, 3, config.vocabularySize])
+    }
+
+    @Test("qwen4_moe types are registered and routed to qwen")
+    func qwen4MoeRegistered() async throws {
+        var json = try JSONSerialization.jsonObject(with: tinyTextJSON) as! [String: Any]
+        json["model_type"] = "qwen4_moe_text"
+        let data = try JSONSerialization.data(withJSONObject: ["model_type": "qwen4_moe", "text_config": json])
+        let model = try await LLMTypeRegistry.shared.createModel(configuration: data, modelType: "qwen4_moe")
+        #expect(model is Qwen4ExpModel)
+    }
 }

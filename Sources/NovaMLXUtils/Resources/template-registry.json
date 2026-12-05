@@ -11,7 +11,9 @@
     },
     "byFamilyArch": {
       "_doc": "Key format: '<family>_<architecture>' — e.g. 'qwen_Qwen2ForCausalLM'. Empty by default; populate when a whole architecture needs an override.",
-      "deepseek_deepseek_v41": "deepseek_v41"
+      "deepseek_deepseek_v41": "deepseek_v41",
+      "_doc_qwen4_moe": "Qwen4-35B-A3B: upstream template with the for-loop iterables `messages + [none]` and `tool_calls or []` parenthesized (swift-jinja 2.3.5 only parses a filter expression after `in`) and loop var `call` renamed `tc` (`call` is a reserved word there).",
+      "qwen_Qwen4MoeForConditionalGeneration": "qwen4_moe"
     },
     "byRepoPrefix": {
       "_doc": "Key is a repo prefix. Useful for community repacks. First-match wins, longest-prefix preferred.",

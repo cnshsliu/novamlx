@@ -105,4 +105,5 @@ This directory is the user-facing documentation, one page per feature.
 |----------------|----------------|------|
 | [Nemotron 3.5 Bolt 文本 / Nemotron 3.5 Bolt text](nemotron-bolt-text.md) | 本地 74B 级异构 MoE，仅文本，思考默认开启。 | preview |
 | [GLM-5.3-Flash 文本 / GLM-5.3-Flash text](glm-5-3-flash.md) | 文本 glm5_next。128 GB 能加载 2-bit，解码会换页；4-bit 要 256 GB 才能加载。 | preview |
+| [Qwen4-35B-A3B 文本 / Qwen4-35B-A3B text](qwen4-35b-a3b.md) | 文本 qwen4_moe，4-bit 约 30 GB，可开关思考；解码未调优。 | preview |
 | [Unlimited OCR](unlimited-ocr.md) | 本地文档解析。OCR-2 用定长 SR-SWA 解码；gen-1 用 R-SWA 环。 | preview |

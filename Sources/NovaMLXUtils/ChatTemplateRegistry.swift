@@ -90,15 +90,23 @@ public final class ChatTemplateRegistry: @unchecked Sendable {
 
     // MARK: - JSON I/O
 
+    /// `.copy("Resources")` nests the file under Resources/ inside the bundle,
+    /// so a lookup without that subdirectory finds nothing.
+    static func registryURL(in bundle: Bundle) -> URL? {
+        for subdir: String? in ["Resources", nil] {
+            if let url = bundle.url(forResource: "template-registry", withExtension: "json", subdirectory: subdir) {
+                return url
+            }
+        }
+        return nil
+    }
+
     private static func loadBundled() -> Document {
         // Bundled at Sources/NovaMLXUtils/Resources/template-registry.json
         // Use ResourceBundleLocator instead of Bundle.module to avoid fatalError
         // on machines where the SPM hardcoded build path doesn't exist
-        if let url = ResourceBundleLocator.url(
-            forResource: "template-registry",
-            withExtension: "json",
-            inBundle: "NovaMLX_NovaMLXUtils"
-        ), let data = try? Data(contentsOf: url) {
+        if let bundle = ResourceBundleLocator.find(bundleName: "NovaMLX_NovaMLXUtils"),
+           let url = registryURL(in: bundle), let data = try? Data(contentsOf: url) {
             return Document.parse(data, source: "bundle") ?? .empty
         }
         // Dev fallback (when SRCROOT is set, e.g. xcodebuild / Xcode tests)
