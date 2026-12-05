@@ -266,8 +266,9 @@ struct Qwen4ExpTests {
         let out = model.sanitize(weights: weights)
         let lm = "language_model.model.layers.0"
         #expect(out["\(lm).ple.ple_embedding.ngram_embedding.shards.0.weight"]?.shape == [11, 32])
-        #expect(out["\(lm).attn_hyper_connection.input_mix_weight_down.weight"]?.shape == [lowrank, hcHidden])
-        #expect(out["\(lm).attn_hyper_connection.block_inject_weight.weight"]?.shape == [hc, hcHidden])
+        // Block inject stays fused in the down projection (one matmul at decode).
+        #expect(out["\(lm).attn_hyper_connection.input_mix_weight_down.weight"]?.shape == [lowrank + hc, hcHidden])
+        #expect(out["\(lm).attn_hyper_connection.block_inject_weight.weight"] == nil)
         #expect(out["\(lm).attn_hyper_connection.hc_norm.weight"]?.sum().item(Float.self) == 0)
         #expect(out["\(lm).linear_attn.norm.weight"]?.sum().item(Float.self) == 8)
 
@@ -279,6 +280,25 @@ struct Qwen4ExpTests {
         let logits = model(tokens, cache: try model.newCache(parameters: nil))
         eval(logits)
         #expect(logits.shape == [1, 3, config.vocabularySize])
+    }
+
+    /// bf16 checkpoints must stay bf16 after sanitize: a float32 n-gram scale or
+    /// folded norm promotes the whole residual stream (2.5x slower decode).
+    @Test("mlx-lm sanitize keeps the checkpoint float dtype")
+    func mlxLmLayoutKeepsDtype() throws {
+        let config = try JSONDecoder().decode(Qwen4ExpTextConfiguration.self, from: tinyTextJSON)
+        let model = Qwen4ExpModel(config)
+        let hcHidden = config.hiddenSize * config.hcCount
+        let p = "model.layers.0"
+        let out = model.sanitize(weights: [
+            "\(p).ple.ple_embedding.ngram_embedding.0.weight": MLXArray.ones([11, 32], dtype: .bfloat16),
+            "\(p).attn_hyper_connection.hc_norm.weight": MLXArray.ones([hcHidden], dtype: .bfloat16),
+        ])
+        let lm = "language_model.model.layers.0"
+        #expect(out["\(lm).attn_hyper_connection.hc_norm.weight"]?.dtype == .bfloat16)
+        let scales = out.filter { $0.key.hasSuffix("weightScale") }
+        #expect(!scales.isEmpty)
+        #expect(scales.values.allSatisfy { $0.dtype == .bfloat16 })
     }
 
     @Test("qwen4_moe types are registered and routed to qwen")

@@ -20,7 +20,7 @@ transformers 的 `Qwen4Moe*` 类都直接继承 `Qwen4Exp*`，所以 NovaMLX 复
 
 - n-gram 表按 head 一张（`ngram_embedding.<h>`，共 16 张、每张约 1,000 万行的素数长度），不是等分的 `shard_N`。
 - `1 + w` 的 norm 已折叠进权重（`linear_attn.norm` 除外），加载时减回 1。
-- `block_inject_weight` 并进了 `input_mix_weight_down` 的最后 `hc_count` 行，加载时拆回来。
+- `block_inject_weight` 并进了 `input_mix_weight_down` 的最后 `hc_count` 行，加载时保持合并（解码时一次矩阵乘同时算出两者）。
 - n-gram 哈希常量不在检查点里，从 config 重建。
 
 上游 chat template 里有 `for message in messages + [none]` 和 `for call in … or []`，swift-jinja 2.3.5 解析不了（`for … in` 后只接受 filter 表达式，`call` 是保留字）。NovaMLX 按 `qwen_Qwen4MoeForConditionalGeneration` 换成内置的 `qwen4_moe.jinja`，只加了括号、改了循环变量名。
@@ -33,13 +33,22 @@ transformers 的 `Qwen4Moe*` 类都直接继承 `Qwen4Exp*`，所以 NovaMLX 复
 
 ## Measurements
 
-M4 Max 128 GB，模型在 USB 外置盘 `/Volumes/WD`：
+M4 Max 128 GB，Release 构建，模型在 PCIe SSD `/Volumes/Samsung768`：
 
-- 加载 493–651 s（大部分是从 USB 读 31 GB）。
-- 解码约 5.3 tok/s（短提示、128–300 token，thinking 开关都一样），TTFT 约 0.5 s。对 A3B 来说偏慢，原因还没查。
+- 加载约 11 s（USB 盘 `/Volumes/WD` 上是 493–651 s）。MLX active 29,817 MB。
+- App 流式解码 54–55 tok/s（800 token，每 50 token 一窗都稳定），TTFT 约 0.1 s。
+- 进程内探针（`Qwen4MoeDecodeSpeedTests`，`NOVA_Q4_DECODE=1`，Release）53–62 tok/s。同一份权重在 mlx-lm（`7b35ab5`）上，同样每 token 同步一次，是 64.5 tok/s。
+
+早先记的 5.3 tok/s 是三个问题叠在一起：
+
+1. App 是 Debug 构建。
+2. 加载后补进去的 n-gram `weightScale` 和减 1 后的 norm 权重是 float32，整条残差流被提升成 float32，每个矩阵乘和逐元素运算都多读写一倍字节。现在跟检查点保持 bf16。
+3. 宿主为自己进程里的图像模型设置了 `MLX_MAX_OPS_PER_BUFFER=1` / `MLX_MAX_MB_PER_BUFFER=1`，worker 继承了它，于是每个算子提交一个 Metal command buffer，解码速度减半（29.6 对 61 tok/s）。现在 worker 启动时不带这两个变量；需要时用 `NOVAMLX_WORKER_MLX_MAX_OPS_PER_BUFFER` / `NOVAMLX_WORKER_MLX_MAX_MB_PER_BUFFER` 显式给 worker 设。
+
+另外 `hc_norm` 等 RMSNorm 和 GDN 的 q/k L2 norm 改用 `MLXFast.rmsNorm`，与 mlx-lm 一致。
 
 ## Limits
 
 - 只有文本。`mlx-community/Qwen4-35B-A3B-4bit`（带视觉）和 `Qwen/Qwen4-35B-A3B`（BF16 / FP8）还没测。
 - 不加载 MTP，没有原生推测解码。
-- 解码速度未调优。
+- 与 mlx-lm 还差约 10%，没有用 `compile` 融合逐元素运算。

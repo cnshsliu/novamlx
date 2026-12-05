@@ -66,6 +66,20 @@ public final class WorkerSupervisor: @unchecked Sendable {
         return pendingRequests.count + streamContinuations.count
     }
 
+    /// The host sets MLX_MAX_OPS_PER_BUFFER=1 / MLX_MAX_MB_PER_BUFFER=1 for its own
+    /// in-process image models (long SDXL buffers trip the background GPU timeout).
+    /// The worker runs LLM decode, where one command buffer per op halves throughput
+    /// (Qwen4-35B-A3B: 29.6 vs 61 tok/s), so drop the host's values. An operator who
+    /// wants them in the worker sets NOVAMLX_WORKER_MLX_MAX_OPS_PER_BUFFER /
+    /// NOVAMLX_WORKER_MLX_MAX_MB_PER_BUFFER.
+    static func workerEnvironment(from host: [String: String]) -> [String: String] {
+        var env = host
+        for name in ["MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER"] {
+            env[name] = host["NOVAMLX_WORKER_" + name]
+        }
+        return env
+    }
+
     public init(workerBinaryPath: String) {
         self.workerBinaryPath = workerBinaryPath
     }
@@ -81,6 +95,7 @@ public final class WorkerSupervisor: @unchecked Sendable {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: workerBinaryPath)
+        proc.environment = Self.workerEnvironment(from: ProcessInfo.processInfo.environment)
         proc.standardInput = stdin
         proc.standardOutput = stdout
         proc.standardError = stderr
