@@ -2853,7 +2853,7 @@ public final class NovaMLXAPIServer: @unchecked Sendable {
                             } else {
                                 isHybrid = false
                             }
-                            let mtpOn = inference.settingsManager.getSettings(record.id).nativeMtpEnabled != false
+                            let mtpOn = inference.isMtpEnabled(record.id)
                             let nativeOn = isLoaded && inference.hasNativeMtp(record.id)
                             let status = DraftModelRegistry.shared.boostStatus(
                                 family: record.family,
@@ -2889,7 +2889,6 @@ public final class NovaMLXAPIServer: @unchecked Sendable {
                         if let live = await TieConversionBroker.shared.snapshot(modelId: record.id) {
                             tie = live
                         }
-                        let mtpSettings = inference.settingsManager.getSettings(record.id)
                         statuses.append(AdminModelStatus(
                             id: record.id,
                             family: record.family.rawValue,
@@ -2902,7 +2901,8 @@ public final class NovaMLXAPIServer: @unchecked Sendable {
                             specBoost: specBoost,
                             tie: tie.status == .none ? nil : tie,
                             nativeMtpAvailable: inference.mtpSwitchAvailable(record.id),
-                            nativeMtpEnabled: mtpSettings.nativeMtpEnabled
+                            // Effective value, so an opt-in head (Qwen4) reports off while unset.
+                            nativeMtpEnabled: inference.isMtpEnabled(record.id)
                         ))
                     }
                     return try Self.jsonResponse(statuses)

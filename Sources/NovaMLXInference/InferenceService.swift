@@ -66,6 +66,7 @@ public final class InferenceService: @unchecked Sendable {
     private var workerModelTypes: [String: ModelType] = [:]
     private var workerHybridModels: Set<String> = []
     private var workerNativeMtpModels: Set<String> = []
+    private var workerNativeMtpOptInModels: Set<String> = []
     private let loadDedup = LoadDedup()
     private let httpLock = NovaMLXLock()
     private var httpToEngine: [String: UUID] = [:]
@@ -155,6 +156,7 @@ public final class InferenceService: @unchecked Sendable {
             self.workerModelTypes.removeAll()
             self.workerHybridModels.removeAll()
             self.workerNativeMtpModels.removeAll()
+            self.workerNativeMtpOptInModels.removeAll()
             // Do NOT saveLoadedModelsList() here — on crash/exit, the persisted file
             // should keep the model list so restoreModels() can reload on next launch.
             // The terminationHandler fires on normal app exit too, which would wipe the list.
@@ -637,6 +639,9 @@ public final class InferenceService: @unchecked Sendable {
                     if flags.nativeMtp {
                         self.workerNativeMtpModels.insert(modelId)
                     }
+                    if flags.nativeMtpOptIn {
+                        self.workerNativeMtpOptInModels.insert(modelId)
+                    }
                 } else {
                     _ = try await self.engine.loadModel(from: url, config: config, progress: progress)
                     let settings = self.settingsManager.getSettings(modelId)
@@ -1109,6 +1114,7 @@ public final class InferenceService: @unchecked Sendable {
             workerModelTypes.removeValue(forKey: identifier.id)
             workerHybridModels.remove(identifier.id)
             workerNativeMtpModels.remove(identifier.id)
+            workerNativeMtpOptInModels.remove(identifier.id)
         } else {
             engine.unloadModel(identifier)
         }
@@ -1193,8 +1199,22 @@ public final class InferenceService: @unchecked Sendable {
         return isModelLoaded(dflash.draftModelId) || companionMtpOnDisk(dflash.draftModelId)
     }
 
+    /// The effective MTP switch: what the UI shows and what Spec Boost reports.
+    /// Opt-in heads (Qwen4) are off while `native_mtp` is unset; the engine's
+    /// request route follows the same rule (`NativeMtpPolicy`).
     public func isMtpEnabled(_ modelId: String) -> Bool {
-        settingsManager.getSettings(settingsManager.resolveModelId(modelId)).nativeMtpEnabled != false
+        let resolvedId = settingsManager.resolveModelId(modelId)
+        return NativeMtpPolicy.enabled(
+            setting: settingsManager.getSettings(resolvedId).nativeMtpEnabled,
+            optIn: isNativeMtpOptIn(resolvedId))
+    }
+
+    public func isNativeMtpOptIn(_ modelId: String) -> Bool {
+        let resolvedId = settingsManager.resolveModelId(modelId)
+        if workerMode {
+            return workerNativeMtpOptInModels.contains(resolvedId)
+        }
+        return engine.getContainer(for: resolvedId)?.nativeMtpOptIn ?? false
     }
 
     /// Persist the unified MTP switch (native head + companion auto-load/inject).

@@ -106,7 +106,7 @@ MTP 流与普通贪心不是逐 token 一致：验证是一次块前向，与逐
 | 检查点没有 `mtp.*` 头，或提示不足 2 token | 普通解码 |
 | 其余贪心文本请求 | MTP，depth 2 + bonus |
 
-带图请求仍走 VLM 路径，不用 MTP。注意模型页的 Spec Boost 开关对未设置的模型显示为"开"，但 Qwen4 的原生 MTP 只在显式打开时生效。
+带图请求仍走 VLM 路径，不用 MTP。模型页的 Spec Boost 开关和状态接口（`native_mtp_enabled`）对 Qwen4 报告的是生效值：未设置时显示"关"，与实际路由一致（`NativeMtpPolicy`）。
 ## Limits
 
 - 只支持图片；视频输入没有测。

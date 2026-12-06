@@ -175,6 +175,8 @@ public struct WorkerMessage: Codable, Sendable {
     public let loadPhase: String?
     public let hasLinearAttention: Bool?
     public let hasNativeMtp: Bool?
+    /// The head is opt-in: an unset `native_mtp` switch means off.
+    public let hasNativeMtpOptIn: Bool?
     /// Production fused scheduler, reported with memory stats from the worker.
     public let fusedActiveSequences: Int?
     public let fusedPeakBatchWidth: Int?
@@ -203,6 +205,7 @@ public struct WorkerMessage: Codable, Sendable {
         loadPhase: String? = nil,
         hasLinearAttention: Bool? = nil,
         hasNativeMtp: Bool? = nil,
+        hasNativeMtpOptIn: Bool? = nil,
         fusedActiveSequences: Int? = nil,
         fusedPeakBatchWidth: Int? = nil,
         fusedPeakForwardWidth: Int? = nil,
@@ -229,6 +232,7 @@ public struct WorkerMessage: Codable, Sendable {
         self.loadPhase = loadPhase
         self.hasLinearAttention = hasLinearAttention
         self.hasNativeMtp = hasNativeMtp
+        self.hasNativeMtpOptIn = hasNativeMtpOptIn
         self.fusedActiveSequences = fusedActiveSequences
         self.fusedPeakBatchWidth = fusedPeakBatchWidth
         self.fusedPeakForwardWidth = fusedPeakForwardWidth

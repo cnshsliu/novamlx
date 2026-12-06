@@ -23,6 +23,7 @@ public struct ModelSettings: Codable, Sendable, Equatable {
     public var thinkingBudget: Int?
     public var kvMemoryBytesPerTokenOverride: Int?
     /// Native in-graph MTP. `nil`/true = use it when the checkpoint has MTP weights; false = serial decode.
+    /// Opt-in models (see `NativeMtpPolicy`) read `nil` as off; the engine and the UI agree through it.
     public var nativeMtpEnabled: Bool?
     /// Remembered load-time answers for speculative companions, keyed by accelerator id.
     /// `true` loads it next time; `false` skips the prompt. Known-slower profiles still stay off.

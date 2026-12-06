@@ -23,6 +23,8 @@ public final class ModelContainer: @unchecked Sendable {
     /// The Nova verify iterator for that head is disabled; decode stays serial
     /// until the head is ported to MLXLMCommon `MTPDrafterModel`.
     public var hasNativeMtp = false
+    /// The head is opt-in (`NativeMtpPolicy`): unset switch = off.
+    public var nativeMtpOptIn = false
     /// Compiled single-token decode segments from mlx-swift-lm (0 = general path).
     public var compiledDecodeSegmentCount = 0
     public private(set) var wiredReservationTicket: WiredMemoryTicket?
@@ -1220,19 +1222,21 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
 
         progress?(.warmingUp)
 
-        let decodeInfo = await mlxContainer.perform { (context: ModelContext) -> SendableBox<(Int, Int, Bool)> in
+        let decodeInfo = await mlxContainer.perform { (context: ModelContext) -> SendableBox<(Int, Int, Bool, Bool)> in
             // loadWeights already called prepare() except TIE, which now also prepares.
             // Re-run is cheap/idempotent for fused GDN; required if a loader skipped it.
             try? context.model.prepare()
             let compiled = (context.model as? any CompiledDecodeReporting)?.compiledDecodeSegmentCount ?? 0
             let mtpLen = (context.model as? any MtpDrafter)?.mtpBlockSize ?? 0
             let nativeMtp = context.model is any MtpTarget && mtpLen >= 2
-            return SendableBox((compiled, mtpLen, nativeMtp))
+            let optIn = nativeMtp && Qwen4MtpRouting.isQwen4(context.model)
+            return SendableBox((compiled, mtpLen, nativeMtp, optIn))
         }
         container.compiledDecodeSegmentCount = decodeInfo.value.0
         container.hasNativeMtp = decodeInfo.value.2
+        container.nativeMtpOptIn = decodeInfo.value.3
         NovaMLXLog.info(
-            "[Engine] decode path \(config.identifier.id): compiledSegments=\(decodeInfo.value.0) nativeMtpHead=\(decodeInfo.value.2) mtpBlock=\(decodeInfo.value.1) nativeMtpVerify=opt-in (Ling, Qwen4)"
+            "[Engine] decode path \(config.identifier.id): compiledSegments=\(decodeInfo.value.0) nativeMtpHead=\(decodeInfo.value.2) optIn=\(decodeInfo.value.3) mtpBlock=\(decodeInfo.value.1) nativeMtpVerify=opt-in (Ling, Qwen4)"
         )
 
         // Warm the weights and kernels so the first request does not pay for it.

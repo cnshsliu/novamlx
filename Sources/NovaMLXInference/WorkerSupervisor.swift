@@ -178,6 +178,7 @@ public final class WorkerSupervisor: @unchecked Sendable {
     public struct LoadFlags: Sendable {
         public let hybrid: Bool
         public let nativeMtp: Bool
+        public let nativeMtpOptIn: Bool
     }
 
     @discardableResult
@@ -200,7 +201,8 @@ public final class WorkerSupervisor: @unchecked Sendable {
         }
         return LoadFlags(
             hybrid: response.hasLinearAttention ?? false,
-            nativeMtp: response.hasNativeMtp ?? false
+            nativeMtp: response.hasNativeMtp ?? false,
+            nativeMtpOptIn: response.hasNativeMtpOptIn ?? false
         )
     }
 
