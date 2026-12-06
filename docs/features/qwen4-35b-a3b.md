@@ -1,12 +1,12 @@
-# Qwen4-35B-A3B (text)
+# Qwen4-35B-A3B
 
-**Pitch:** Text-only Qwen4-35B-A3B (`qwen4_moe`) on Apple Silicon: a 4-bit pack that loads in about 30 GB of unified memory, with thinking on or off.
+**Pitch:** Qwen4-35B-A3B (`qwen4_moe`) on Apple Silicon: a 4-bit pack that loads in about 30 GB of unified memory, reads images, and chats with thinking on or off.
 
 在 Apple Silicon 上按文本 LLM 加载 Qwen4-35B-A3B。`model_type` 为 `qwen4_moe`（文本配置 `qwen4_moe_text`）。目录状态是 preview：输出正确，解码速度还没有调优。
 
 ## Who it is for
 
-已经在 Mac 上用 NovaMLX 跑本地模型，想试 Qwen4 第一款 MoE 的人。不需要看图或看视频；视觉塔和 MTP 头这次都不加载。
+已经在 Mac 上用 NovaMLX 跑本地模型，想试 Qwen4 第一款 MoE 的人。纯文本用 `-4bit-text`；要看图用带视觉的 `-4bit`。MTP 头不加载。
 
 ## What it does
 
@@ -15,6 +15,7 @@ transformers 的 `Qwen4Moe*` 类都直接继承 `Qwen4Exp*`，所以 NovaMLX 复
 | 仓库 | 磁盘 | 统一内存（实测） |
 |------|------|------------------|
 | `mlx-community/Qwen4-35B-A3B-4bit-text` | 31.3 GB（7 个 safetensors） | 加载后 MLX active 29,817 MB |
+| `mlx-community/Qwen4-35B-A3B-4bit`（带视觉） | 32.2 GB | 加载后 MLX active 30,668 MB |
 
 这份是 mlx-lm 转换的，权重布局与 HF / mlx-vlm 不同，`sanitize` 会自动识别并转换：
 
@@ -24,6 +25,14 @@ transformers 的 `Qwen4Moe*` 类都直接继承 `Qwen4Exp*`，所以 NovaMLX 复
 - n-gram 哈希常量不在检查点里，从 config 重建。
 
 上游 chat template 里有 `for message in messages + [none]` 和 `for call in … or []`，swift-jinja 2.3.5 解析不了（`for … in` 后只接受 filter 表达式，`call` 是保留字）。NovaMLX 按 `qwen_Qwen4MoeForConditionalGeneration` 换成内置的 `qwen4_moe.jinja`，只加了括号、改了循环变量名。
+
+## 看图（`-4bit`）
+
+两份检查点的 `architectures` 和 `model_type` 都是 `Qwen4MoeForConditionalGeneration` / `qwen4_moe`。区别只在 `vision_config`：有它的走 VLM 路径，没有的（`-text`）仍是 LLM。
+
+- 视觉塔：27 层 ViT（hidden 1152、16 头、patch 16、2×2 合并、输出 2048），和 Qwen3-VL 的塔一致，直接复用。mlx-lm 把 patch embed 存成 Linear `[1152, 1536]`，加载时 reshape 成 Conv3d；视觉塔保持 bf16。
+- 预处理：`preprocessor_config.json` 没写 `processor_class`，按 `qwen4_moe` 映射到 Qwen3-VL 处理器（smart_resize 以 32 为倍数、均值/方差 0.5、双三次）。640×420 的图缩到 640×416，即 260 个图像 token。
+- 位置：图像 token 用交错 MRoPE（t, h, w，`mrope_section` [11, 11, 10]），照 mlx-lm PR #2141 的 `_image_deltas`。图像之后的文本从最大位置加一继续，偏移存在每层的 `QSAKVCache` 上，解码仍走 1-D RoPE。纯文本 prompt 不受影响。
 
 ## How to try
 
@@ -58,8 +67,15 @@ M4 Max 128 GB，Release 构建，模型在 PCIe SSD `/Volumes/Samsung768`：
 - mlx-swift 升到上游 main（0.33.0+8，mlx v0.32.4），并用 `Scripts/patch-mlx-bf16-scalar.swift` 让 `MLXArray(bfloat16:)` 直接按 bf16 位构造标量，不再经过 float32 + `AsType`（已提交上游 PR ml-explore/mlx-swift#534）。进程内 61 → 62–64 tok/s。
 - 解码（L == 1）时，hyper-connection 的门控（silu / 2·sigmoid）、混合（sigmoid · streams 求均值）和 inject 各编成一个 `compile` 内核（`Qwen4ExpFused`），每步 GPU 算子 5,791 → 5,071（mlx-lm 6,011）。prefill 仍走普通算子。进程内 64.4–66.4 tok/s，App 约 62 tok/s。
 
+看图对照（同一张 640×420 图：左红圆、右蓝方、下方黑字 "NOVA 42"；关思考、贪心）：
+
+- mlx-lm PR #2141：`A red circle and a blue square are displayed side by side, with the text "NOVA 42" written below them.`，296 个 prompt token。
+- NovaMLX API：逐字相同，296 个 prompt token，27 个输出 token。进程内对照（`Qwen4MoeVisionTests`，`NOVA_Q4V=1`）喂同一份像素，前 29 个贪心 id 到 `<|im_end|>` 为止完全一致，首步 top-2 相同。
+- 带图解码：300 token 左右的描述在 App 里约 44 tok/s（含 prefill 的端到端），开思考 400 token 约 58 tok/s。
+
 ## Limits
 
-- 只有文本。`mlx-community/Qwen4-35B-A3B-4bit`（带视觉）和 `Qwen/Qwen4-35B-A3B`（BF16 / FP8）还没测。
+- 只支持图片；视频输入没有测。
+- `Qwen/Qwen4-35B-A3B`（BF16 / FP8）还没测。
 - 不加载 MTP，没有原生推测解码。
 - 进程内已与 mlx-lm 持平；App 流式比进程内慢约 5%（HTTP 流和 detokenize 开销）。

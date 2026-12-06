@@ -284,6 +284,7 @@ let package = Package(
                 "NovaMLXCore",
                 "NovaMLXUtils",
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                .product(name: "MLXVLM", package: "mlx-swift-lm"),
                 .product(name: "LTX2", package: "ltx2-swift"),
                 .product(name: "Tokenizers", package: "swift-transformers"),
             ],

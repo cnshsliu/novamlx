@@ -434,6 +434,13 @@ done
 
 # Also sync mlx.metallib if present in build dir but missing/different in app bundle.
 METALLIB_SRC="$BUILD_BIN_DIR/mlx.metallib"
+# The shader step writes .build/<arch>-apple-macosx/<cfg>/mlx.metallib, which is not
+# BUILD_BIN_DIR when SwiftPM builds into .build/out/Products/<Cfg>. Without this
+# fallback the app keeps a metallib from before an mlx upgrade and aborts on new
+# kernels ("Unable to load kernel gather_mm_offsets").
+if [ ! -f "$METALLIB_SRC" ]; then
+	METALLIB_SRC=".build/${ARCH}-apple-macosx/${CONFIG}/mlx.metallib"
+fi
 METALLIB_DST="$APP_MACOS/mlx.metallib"
 if [ -f "$METALLIB_SRC" ]; then
 	if [ ! -f "$METALLIB_DST" ] || [ "$METALLIB_SRC" -nt "$METALLIB_DST" ]; then

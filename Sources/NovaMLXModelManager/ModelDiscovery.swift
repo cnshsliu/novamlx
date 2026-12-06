@@ -62,7 +62,7 @@ public final class ModelDiscovery: Sendable {
 
     private static let vlmModelTypes: Set<String> = [
         "qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe",
-        "qwen4_exp",
+        "qwen4_exp", "qwen4_moe",
         "gemma3", "llava", "llava_next", "llava-qwen2", "mllama",
         "idefics3", "internvl_chat", "phi3_v", "paligemma", "mistral3",
         "gemma4",
