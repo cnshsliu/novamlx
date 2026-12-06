@@ -120,9 +120,22 @@ struct DefensiveEosInjectionTests {
         #expect(result.isEmpty, "No defensive injection for non-Gemma families")
     }
 
-    @Test("All non-Gemma families round-trip without modification")
+    @Test("Flint gets its end-of-text and role-header stops injected")
+    func flintInjectsCanonicalStops() {
+        MLXEngine._resetDefensiveEosWarningCache()
+        let container = makeContainer(id: "RecursiveSI/flint", family: NovaMLXCore.ModelFamily.flint)
+        let modelConfig = makeUpstreamConfig(eosTokenIds: [150001])
+
+        let result = MLXEngine.defensiveEosTokenIds(for: modelConfig, container: container)
+
+        #expect(result == [150001, 150003, 150005, 150018])
+    }
+
+    @Test("All families without defensive defaults round-trip without modification")
     func allNonGemmaFamiliesPassthrough() {
-        let nonGemma: [ModelFamily] = ModelFamily.allCases.filter { $0 != .gemma }
+        // Gemma and Flint have canonical stop sets (tested above); every other
+        // family must pass through untouched.
+        let nonGemma: [ModelFamily] = ModelFamily.allCases.filter { $0 != .gemma && $0 != .flint }
         let probe: Set<Int> = [42, 99]
 
         for family in nonGemma {
