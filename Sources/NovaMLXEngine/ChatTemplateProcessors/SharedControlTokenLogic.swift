@@ -58,12 +58,31 @@ enum SharedControlTokenLogic {
     ) -> (String, Bool) {
         accumulated += text
         let totalLen = accumulated.count
+        let maxLen = patterns.map(\.count).max() ?? 0
+        // Only the tail window needs scanning: every earlier call already searched
+        // the whole accumulated text and found no match, so any NEW match must
+        // include at least one character of this chunk, i.e. start no earlier than
+        // maxLen before the chunk began. Scanning the full text per chunk was
+        // O(tokens² × patterns). Every match or partial match starts with some
+        // pattern's first character; plain text chunks contain none and skip both
+        // scans. (Same windowing as MLXEngine.filterControlInChunk.)
+        let firstChars = Set(patterns.compactMap(\.first))
+        let windowLen = min(totalLen, maxLen + text.count)
+        let window = accumulated.suffix(windowLen)
+        let windowHasCandidate = window.contains { firstChars.contains($0) }
+        guard windowHasCandidate else {
+            if totalLen > yieldedCount {
+                let cleanText = String(accumulated.dropFirst(yieldedCount))
+                yieldedCount = totalLen
+                return (cleanText, false)
+            }
+            return ("", false)
+        }
 
         // 1. Full control token match — trim and stop.
         // Thinking close/open tags are phase markers, not EOS.
-        for pattern in patterns {
-            if isThinkingStopPattern(pattern) { continue }
-            if let range = accumulated.range(of: pattern) {
+        for pattern in patterns where !isThinkingStopPattern(pattern) {
+            if let range = window.range(of: pattern) {
                 let safeEnd = accumulated.distance(from: accumulated.startIndex, to: range.lowerBound)
                 let cleanText: String
                 if safeEnd > yieldedCount {
@@ -77,15 +96,15 @@ enum SharedControlTokenLogic {
         }
 
         // 2. Partial prefix check — buffer tail that could be start of a control token
-        let maxLen = patterns.map(\.count).max() ?? 0
         let checkLen = min(totalLen, maxLen)
         var safeEnd = totalLen
         if checkLen > 0 {
+            var suffixStart = accumulated.endIndex
             for i in 1...checkLen {
-                let suffixStart = accumulated.index(accumulated.endIndex, offsetBy: -i)
+                suffixStart = accumulated.index(before: suffixStart)
+                guard firstChars.contains(accumulated[suffixStart]) else { continue }
                 let suffix = accumulated[suffixStart...]
-                for pattern in patterns {
-                    if isThinkingStopPattern(pattern) { continue }
+                for pattern in patterns where !isThinkingStopPattern(pattern) {
                     if pattern.hasPrefix(suffix) {
                         safeEnd = min(safeEnd, totalLen - i)
                     }
