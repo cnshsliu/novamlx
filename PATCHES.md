@@ -17,8 +17,27 @@ This document tracks all patches applied to external MLX libraries that NovaMLX 
 | Pre-quantized QuantizedEmbedding init | mlx-swift | `Source/MLXNN/Quantized.swift` | Active |
 | Local mlx-swift dependency | mlx-swift-lm | `Package.swift` | Active |
 | Metal stream encoder on the evaluating thread | mlx-swift | `mlx/backend/metal/device.cpp` | Active |
+| bfloat16 scalar without astype | mlx-swift | `Source/MLX/MLXArray+Init.swift` | Active, upstream PR [#534](https://github.com/ml-explore/mlx-swift/pull/534) |
 
 **Test model:** `mlx-community/Qwen3.6-35B-A3B-nvfp4`
+
+## Patch: bfloat16 scalar without astype
+
+**File:** `vendors/mlx-swift/Source/MLX/MLXArray+Init.swift`
+
+**Script:** `Scripts/patch-mlx-bf16-scalar.swift`, run from `./build.sh`.
+
+**Problem:** `MLXArray(bfloat16:)` built a float32 scalar and called `mlx_astype`. Every op that mixes a Swift scalar with a bf16 array (`x * 0.5`) then carried an extra `AsType` kernel on each evaluation. Python MLX builds the bf16 scalar directly.
+
+**Fix:** build the scalar from its bf16 bits (round-to-nearest-even, NaN `0x7FC0`, same as `mlx/types/bf16.h`).
+
+**Upstream:** https://github.com/ml-explore/mlx-swift/pull/534. When it is merged, the script prints `upstream fix present`; delete the script and its `build.sh` line.
+
+## vendors/mlx-swift base (2026-12-06)
+
+`vendors/mlx-swift` is on local branch `novamlx-main`: upstream `main` `1b5b52c` (0.33.0+8) plus one commit with the NovaMLX-TIE hooks and the `Cmlx` product. Its `Source/Cmlx/mlx` submodule is on local branch `novamlx-0.32.4`: mlx v0.32.4 plus a backport of affine `qmv_mma` (mlx #4787, not in v0.32.4). `mlx-generated/quantized.cpp` was regenerated from that tree. The old base is kept on branches `novamlx-0.32.3-backup` in both repos.
+
+API changes absorbed: `compile { }` without `inputs:` now picks a `@Sendable` overload, so call sites that capture `self` pass `inputs: []`; `mlx_distributed_group_rank/size` became `..._get_rank/get_size`.
 
 ## Patch: Metal stream encoder on the evaluating thread
 

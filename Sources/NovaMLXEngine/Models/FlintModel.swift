@@ -467,7 +467,7 @@ final class FlintCompiledLayer {
         let sliding = layer.useSliding
 
         // A(x, pos) -> (q, k, v), all shapes static at L=1.
-        segA = compile { [self] (x: MLXArray, pos: MLXArray) in
+        segA = compile(inputs: []) { [self] (x: MLXArray, pos: MLXArray) in
             let (B, L) = (x.dim(0), x.dim(1))
             var q = attn.qNorm(attn.qProj(x).reshaped(B, L, args.attentionHeads, -1))
                 .transposed(0, 2, 1, 3)
@@ -485,7 +485,7 @@ final class FlintCompiledLayer {
 
         // B(attnOut, residual) -> nextX.
         let layer = self.layer
-        segB = compile { (attnOut: MLXArray, residual: MLXArray) in
+        segB = compile(inputs: []) { (attnOut: MLXArray, residual: MLXArray) in
             let h = residual + layer.selfAttn.oProj(attnOut.swappedAxes(1, 2).reshaped(residual.dim(0), residual.dim(1), -1))
             let normed = layer.postNorm(h)
             if let moe = layer.mlp as? FlintSparseMoeBlock {

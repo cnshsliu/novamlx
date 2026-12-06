@@ -26,13 +26,17 @@ public final class DistributedGroup: @unchecked Sendable, Equatable {
     /// Rank of this process in the group. `-1` if the group is not valid.
     public var rank: Int {
         guard cGroup.ctx != nil else { return -1 }
-        return Int(mlx_distributed_group_rank(cGroup))
+        var value: Int32 = 0
+        guard mlx_distributed_group_get_rank(&value, cGroup) == 0 else { return -1 }
+        return Int(value)
     }
 
     /// Size (number of processes) in the group. `0` if the group is not valid.
     public var size: Int {
         guard cGroup.ctx != nil else { return 0 }
-        return Int(mlx_distributed_group_size(cGroup))
+        var value: Int32 = 0
+        guard mlx_distributed_group_get_size(&value, cGroup) == 0 else { return 0 }
+        return Int(value)
     }
 
     /// Whether this group represents a valid, initialized distributed group.

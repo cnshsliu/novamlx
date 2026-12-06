@@ -246,8 +246,8 @@ struct BailingMoeV3LeakFixtureTests {
                 func once() {
                     let w1 = MLXArray.zeros([2048, 2048], dtype: .float32)
                     let w2 = MLXArray.zeros([2048, 2048], dtype: .float32)
-                    let f1: ([MLXArray]) -> [MLXArray] = compile { a in [matmul(a[0], w1)] }
-                    let f2: ([MLXArray]) -> [MLXArray] = compile { a in [matmul(a[0], w2) + a[0]] }
+                    let f1: ([MLXArray]) -> [MLXArray] = compile(inputs: []) { a in [matmul(a[0], w1)] }
+                    let f2: ([MLXArray]) -> [MLXArray] = compile(inputs: []) { a in [matmul(a[0], w2) + a[0]] }
                     let x = MLXArray.zeros([8, 2048], dtype: .float32)
                     for _ in 0..<3 { eval(f2(f1([x]))) }
                 }

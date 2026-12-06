@@ -3,7 +3,7 @@ import Testing
 import MLX
 @testable import NovaMLXDistributed
 
-@Suite("PipelineLayer")
+@Suite("PipelineLayer", .serialized)  // tests share pipelineQueueSends and prefillSendQueue
 struct PipelineLayerTests {
 
     @Test("PendingSend stores output, destination, and group")

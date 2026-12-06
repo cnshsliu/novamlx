@@ -221,6 +221,11 @@ swift Scripts/patch-mlx-compile-cache.swift
 echo "→ Applying MLX compile-erase detach patch..."
 swift Scripts/patch-mlx-compile-erase-detach.swift
 
+# MLXArray(bfloat16:) went float32 -> astype, adding an AsType kernel per Swift
+# scalar in every bf16 graph. Upstream PR ml-explore/mlx-swift#534.
+echo "→ Applying MLX bfloat16 scalar patch..."
+swift Scripts/patch-mlx-bf16-scalar.swift
+
 # DFlash2 target taps. Upstream mlx-swift-lm has no DFlashTarget; the local
 # fork already verifies on the text model. Hooks are skipped when present.
 if [ -d mlx-swift-lm ]; then

@@ -306,7 +306,7 @@ final class Qwen21Transformer: Module {
     /// prompt has its own length and therefore its own graph, instead of
     /// recompiling on every step.
     private var compiledDenoise:
-        [DenoiseKey: @Sendable (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray) -> MLXArray] = [:]
+        [DenoiseKey: (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray) -> MLXArray] = [:]
 
     init(
         inChannels: Int = 64,
@@ -342,7 +342,7 @@ final class Qwen21Transformer: Module {
         )
         let key = DenoiseKey(textLen: textLen, imageTokens: latents.dim(1))
         if compiledDenoise[key] == nil {
-            compiledDenoise[key] = compile { [unowned self] latents, encoder, sigma, ropeCos, ropeSin in
+            compiledDenoise[key] = compile(inputs: []) { [unowned self] latents, encoder, sigma, ropeCos, ropeSin in
                 self.denoise(
                     latents: latents, encoder: encoder, sigma: sigma, ropeCos: ropeCos, ropeSin: ropeSin
                 )
