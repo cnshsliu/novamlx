@@ -419,15 +419,15 @@ struct TrimControlTokensTests {
         }
         let elapsed = Date().timeIntervalSince(started)
         #expect(elapsed < 1.0, "filterControlInChunk regressed: \(elapsed)s for 3000 chunks")
-        // A control token straddling two chunks is still caught.
-        let (stop1, _) = { () -> (String, Bool) in
-            var a = acc; var y = yielded
-            return MLXEngine.filterControlInChunk(" tail<|end_of", accumulated: &a, yieldedCount: &y, patterns: patterns)
-        }()
-        _ = stop1
+        // A control token straddling two chunks is still caught: the first
+        // chunk yields the text before the partial token and buffers the rest.
+        let (head, stopHead) = MLXEngine.filterControlInChunk(
+            " tail<|end_of", accumulated: &acc, yieldedCount: &yielded, patterns: patterns)
+        #expect(stopHead == false)
+        #expect(head == " tail")
         let (text, shouldStop) = MLXEngine.filterControlInChunk(
             "_text|>junk", accumulated: &acc, yieldedCount: &yielded, patterns: patterns)
         #expect(shouldStop == true)
-        #expect(text == " tail")
+        #expect(text == "")
     }
 }

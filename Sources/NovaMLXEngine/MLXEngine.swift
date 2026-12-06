@@ -2974,11 +2974,14 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
         // maxLen before the chunk began. Scanning the full accumulated text
         // per chunk was O(tokens² × patterns) — a Flint session stream with
         // ~150 control patterns burned minutes of CPU at 100% here.
+        // Every match or partial match starts with some pattern's first
+        // character; plain text chunks contain none and skip both scans.
+        let firstChars = Set(patterns.compactMap(\.first))
         let windowLen = min(totalLen, maxLen + text.count)
-        let windowStart = accumulated.index(
-            accumulated.endIndex, offsetBy: -windowLen)
-        for pattern in patterns {
-            if let range = accumulated.range(of: pattern, range: windowStart..<accumulated.endIndex) {
+        let window = accumulated.suffix(windowLen)
+        let windowHasCandidate = window.contains { firstChars.contains($0) }
+        for pattern in patterns where windowHasCandidate {
+            if let range = window.range(of: pattern) {
                 let safeEnd = accumulated.distance(from: accumulated.startIndex, to: range.lowerBound)
                 let cleanText: String
                 if safeEnd > yieldedCount {
@@ -2994,9 +2997,11 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
         // 2. Partial prefix check — if tail could be start of a control token, buffer it
         let checkLen = min(totalLen, maxLen)
         var safeEnd = totalLen
-        if checkLen > 0 {
+        if checkLen > 0, windowHasCandidate {
+            var suffixStart = accumulated.endIndex
             for i in 1...checkLen {
-                let suffixStart = accumulated.index(accumulated.endIndex, offsetBy: -i)
+                suffixStart = accumulated.index(before: suffixStart)
+                guard firstChars.contains(accumulated[suffixStart]) else { continue }
                 let suffix = accumulated[suffixStart...]
                 for pattern in patterns {
                     if pattern.hasPrefix(suffix) {
