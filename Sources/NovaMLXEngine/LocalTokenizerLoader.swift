@@ -71,6 +71,16 @@ final class LocalTokenizerLoader: MLXLMCommon.TokenizerLoader, @unchecked Sendab
             let upstream = try await Tokenizers.AutoTokenizer.from(modelFolder: directory)
             return TokenizerBridge(upstream)
         }
+        // Official Qwen4 checkpoints (Qwen/Qwen4-35B-A3B, -FP8) ship a tiktoken
+        // tokenizer at the top level and the HF tokenizer.json + Jinja chat template
+        // under tokenizer-compat/ (same vocabulary as the mlx-community packs).
+        let compat = directory.appendingPathComponent("tokenizer-compat")
+        if FileManager.default.fileExists(
+            atPath: compat.appendingPathComponent("tokenizer.json").path)
+        {
+            let upstream = try await Tokenizers.AutoTokenizer.from(modelFolder: compat)
+            return TokenizerBridge(upstream)
+        }
         if NovaMLXEngine.isDFlashDraftConfig(at: directory) {
             let fallbacks = [
                 "mlx-community/Qwen3.8-27B-8bit",

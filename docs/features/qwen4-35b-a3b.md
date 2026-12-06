@@ -6,7 +6,7 @@
 
 ## Who it is for
 
-已经在 Mac 上用 NovaMLX 跑本地模型，想试 Qwen4 第一款 MoE 的人。纯文本用 `-4bit-text`；要看图用带视觉的 `-4bit`。MTP 头不加载。
+已经在 Mac 上用 NovaMLX 跑本地模型，想试 Qwen4 第一款 MoE 的人。纯文本用 `-4bit-text`；要看图用带视觉的 `-4bit`。官方 `Qwen/Qwen4-35B-A3B-FP8` 也能加载，原生 MTP 头有进程内验证用的贪心迭代器，还没接进 App。
 
 ## What it does
 
@@ -73,9 +73,28 @@ M4 Max 128 GB，Release 构建，模型在 PCIe SSD `/Volumes/Samsung768`：
 - NovaMLX API：逐字相同，296 个 prompt token，27 个输出 token。进程内对照（`Qwen4MoeVisionTests`，`NOVA_Q4V=1`）喂同一份像素，前 29 个贪心 id 到 `<|im_end|>` 为止完全一致，首步 top-2 相同。
 - 带图解码：300 token 左右的描述在 App 里约 44 tok/s（含 prefill 的端到端），开思考 400 token 约 58 tok/s。
 
+## 官方 FP8 权重与原生 MTP
+
+`Qwen/Qwen4-35B-A3B-FP8`（60 GB，33 个分片）只有路由专家和 PLE n-gram 表是 E4M3，其余 BF16。加载时：
+
+- 专家按 128×128 块乘 `weight_scale_inv` 反量化，再重量化成 8-bit affine（group 64）。整套 bf16 专家要 66 GB，8-bit 约 35 GB。
+- PLE 表保持 E4M3 字节（20 GB），查表后才解码，并乘上检查点里的 `weight_scale`。
+- 分词器取 `tokenizer-compat/`（顶层只有 tiktoken）。chat template 用内置的 `qwen4_moe.jinja`。
+
+进程内（Release，`Qwen4MtpDecodeTests`，`NOVA_Q4_MTP=1`）：加载约 100 s，RSS 约 45 GB，关思考贪心输出连贯。机器上同时有别的负载，绝对速度在 13–40 tok/s 之间浮动，只看同一轮里的相对值：
+
+| 提示（200 token） | 普通贪心 | MTP depth 1 | depth 2 | depth 3 |
+|---|---|---|---|---|
+| 写 Python 合并有序列表 | 21.0 / 21.7 | 31.0（接受 96%） | 34.6（81%） | 26.0（64%） |
+| 写灯塔看守人的长故事 | 23.5 / 22.7 | 21.5（59%） | 17.2（41%） | 15.2（28%） |
+
+普通贪心两列是 MTP 前后各测一次。代码类提示 depth 2 快约 1.6 倍，散文提示 MTP 反而慢。
+
+MTP 流与普通贪心不是逐 token 一致：验证是一次块前向，与逐 token 解码在 bf16 下 logits 差约 0.6–1.9。代码提示在第 52 个 token 分叉，分叉点两个候选的 logit 差为 0（并列）。散文提示在第 4 个 token 分叉，差 0.375。两条流都是有效的贪心解码。
+
 ## Limits
 
 - 只支持图片；视频输入没有测。
-- `Qwen/Qwen4-35B-A3B`（BF16 / FP8）还没测。
-- 不加载 MTP，没有原生推测解码。
+- BF16 权重（113.7 GB）没测，128 GB 机器装不下 bf16 专家。
+- 原生 MTP 只在进程内迭代器（`Qwen4MtpTokenIterator`，`NOVAMLX_QWEN4_MTP_DEPTH` 设深度）里跑，App 的请求仍走普通解码。散文类提示接受率低，开了反而慢。
 - 进程内已与 mlx-lm 持平；App 流式比进程内慢约 5%（HTTP 流和 detokenize 开销）。

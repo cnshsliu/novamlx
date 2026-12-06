@@ -811,7 +811,18 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
     ///   • If neither source has a usable template, log a clear error. We
     ///     intentionally do NOT inject a generic fallback — guessing a chat
     ///     format for an arbitrary model corrupts inference more often than not.
-    private static func ensureChatTemplate(modelDir: URL, modelId: String, family: ModelFamily, architecture: String? = nil) {
+    /// Where the tokenizer (and so the chat template) actually lives: official Qwen4
+    /// checkpoints keep the HF tokenizer under `tokenizer-compat/` (LocalTokenizerLoader).
+    static func tokenizerDirectory(for modelDir: URL) -> URL {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: modelDir.appendingPathComponent("tokenizer.json").path) else {
+            return modelDir
+        }
+        let compat = modelDir.appendingPathComponent("tokenizer-compat")
+        return fm.fileExists(atPath: compat.appendingPathComponent("tokenizer.json").path) ? compat : modelDir
+    }
+
+    static func ensureChatTemplate(modelDir: URL, modelId: String, family: ModelFamily, architecture: String? = nil) {
         let fm = FileManager.default
         if family == .flint {
             _ = FlintRecChatTemplate.install(modelDir: modelDir, modelId: modelId)
@@ -1031,7 +1042,7 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         let arch = (configJson?["architectures"] as? [String])?.first
         if !NovaMLXEngine.isDFlashDraftConfig(at: url) {
-            Self.ensureChatTemplate(modelDir: url, modelId: config.identifier.id, family: config.identifier.family, architecture: arch)
+            Self.ensureChatTemplate(modelDir: Self.tokenizerDirectory(for: url), modelId: config.identifier.id, family: config.identifier.family, architecture: arch)
         }
 
         // --- Pre-load memory gate ---

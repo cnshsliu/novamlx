@@ -35,6 +35,9 @@ struct Qwen4MoeDecodeSpeedTests {
     func decode() async throws {
         guard let dir = Self.dir else { print("Q4-DECODE-SKIP: no weights"); return }
         await CustomModelRegistration.ensureRegistered()
+        MLXEngine.ensureChatTemplate(
+            modelDir: MLXEngine.tokenizerDirectory(for: dir), modelId: dir.lastPathComponent,
+            family: .qwen, architecture: "Qwen4MoeForConditionalGeneration")
         let container = try await LLMModelFactory.shared.loadContainer(
             from: dir, using: MLXEngine.tokenizerLoader)
         let tokenizer = await container.tokenizer
@@ -87,6 +90,7 @@ struct Qwen4MoeDecodeSpeedTests {
                 eval(token)
             }
             var build = 0.0, total = 0.0
+            var generated = [Int]()
             for _ in 0 ..< steps {
                 let t0 = Date()
                 logits = model(token.reshaped(1, 1), cache: caches)
@@ -94,6 +98,7 @@ struct Qwen4MoeDecodeSpeedTests {
                 let t1 = Date()
                 eval(token)
                 let t2 = Date()
+                generated.append(token.item(Int.self))
                 build += t1.timeIntervalSince(t0)
                 total += t2.timeIntervalSince(t0)
             }
@@ -102,6 +107,7 @@ struct Qwen4MoeDecodeSpeedTests {
                 + String(format: "%.1f", Double(steps) / total)
                 + " step_ms=\(ms(total)) build_ms=\(ms(build)) eval_ms=\(ms(total - build))"
                 + " logits=\(logits.dtype)"
+                + " text=" + context.tokenizer.decode(tokenIds: generated).debugDescription
         }
         print(report)
     }
