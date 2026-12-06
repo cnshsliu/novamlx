@@ -1232,7 +1232,7 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
         container.compiledDecodeSegmentCount = decodeInfo.value.0
         container.hasNativeMtp = decodeInfo.value.2
         NovaMLXLog.info(
-            "[Engine] decode path \(config.identifier.id): compiledSegments=\(decodeInfo.value.0) nativeMtpHead=\(decodeInfo.value.2) mtpBlock=\(decodeInfo.value.1) nativeMtpVerify=disabled"
+            "[Engine] decode path \(config.identifier.id): compiledSegments=\(decodeInfo.value.0) nativeMtpHead=\(decodeInfo.value.2) mtpBlock=\(decodeInfo.value.1) nativeMtpVerify=opt-in (Ling, Qwen4)"
         )
 
         // Warm the weights and kernels so the first request does not pay for it.
@@ -2415,6 +2415,37 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                 NovaMLXLog.warning(
                     "[MTP:\(request.id.uuidString.prefix(8))] native MTP unavailable (\(error)); plain decode"
                 )
+            }
+        }
+        // Qwen4-35B-A3B native MTP head (Qwen4MtpTokenIterator): opt-in, greedy text
+        // only, depth Qwen4MtpTokenIterator.defaultDepth. The block verify is not
+        // token-identical to serial decode (bf16 logits), and prose prompts accept
+        // too little to pay for it — hence opt-in rather than on by default.
+        if Qwen4MtpRouting.isQwen4(model),
+           let mtp = model as? Qwen4MtpTokenIterator.Model
+        {
+            let cacheSafe = cache.map { c in
+                c.allSatisfy { $0.offset == 0 } && Qwen4MtpTokenIterator.supportsRollback(c)
+            } ?? true
+            let decision = Qwen4MtpRouting.decide(
+                headPresent: mtp.mtpBlockSize >= 2,
+                cacheRollbackSafe: cacheSafe,
+                temperature: parameters.temperature,
+                hasGrammar: grammar,
+                optIn: request.useNativeMtp == true,
+                switchOff: request.useNativeMtp == false)
+            if decision.enabled {
+                do {
+                    let iterator = try Qwen4MtpTokenIterator(
+                        input: input, model: mtp, cache: cache, processor: processor,
+                        parameters: parameters, maxTokens: maxTokens)
+                    NovaMLXLog.info(
+                        "[MTP:\(request.id.uuidString.prefix(8))] Qwen4 native MTP: draft depth \(Qwen4MtpTokenIterator.defaultDepth) + bonus, greedy verify")
+                    return iterator
+                } catch {
+                    NovaMLXLog.warning(
+                        "[MTP:\(request.id.uuidString.prefix(8))] Qwen4 native MTP unavailable (\(error)); plain decode")
+                }
             }
         }
         return try TokenIterator(
@@ -3759,7 +3790,7 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                         draftIsQwenMtpConfig: false,
                         temperature: parameters.temperature,
                         nativeHeadMatched: request.useNativeMtp != false
-                            && model.value is any MtpTarget && !(model.value is BailingMoeV3Model)
+                            && !Qwen4MtpRouting.isQwen4(model.value) && model.value is any MtpTarget && !(model.value is BailingMoeV3Model)
                             && ((model.value as? any MtpDrafter)?.mtpBlockSize ?? 0) >= 2
                     ) == .nativeStubDisabled {
                         logNativeMtpStubDisabled(tag: "GENERATE:\(String(request.id.uuidString.prefix(8)))")
@@ -4553,7 +4584,7 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                                 draftIsQwenMtpConfig: false,
                                 temperature: parameters.temperature,
                                 nativeHeadMatched: request.useNativeMtp != false
-                                    && model.value is any MtpTarget && !(model.value is BailingMoeV3Model)
+                                    && !Qwen4MtpRouting.isQwen4(model.value) && model.value is any MtpTarget && !(model.value is BailingMoeV3Model)
                                     && ((model.value as? any MtpDrafter)?.mtpBlockSize ?? 0) >= 2
                             ) == .nativeStubDisabled {
                                 logNativeMtpStubDisabled(tag: "STREAM:\(String(request.id.uuidString.prefix(8)))")

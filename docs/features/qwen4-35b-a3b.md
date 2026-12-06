@@ -6,7 +6,7 @@
 
 ## Who it is for
 
-已经在 Mac 上用 NovaMLX 跑本地模型，想试 Qwen4 第一款 MoE 的人。纯文本用 `-4bit-text`；要看图用带视觉的 `-4bit`。官方 `Qwen/Qwen4-35B-A3B-FP8` 也能加载，原生 MTP 头有进程内验证用的贪心迭代器，还没接进 App。
+已经在 Mac 上用 NovaMLX 跑本地模型，想试 Qwen4 第一款 MoE 的人。纯文本用 `-4bit-text`；要看图用带视觉的 `-4bit`。官方 `Qwen/Qwen4-35B-A3B-FP8` 也能加载，原生 MTP 头已接进 App（opt-in，默认关闭）。
 
 ## What it does
 
@@ -92,9 +92,24 @@ M4 Max 128 GB，Release 构建，模型在 PCIe SSD `/Volumes/Samsung768`：
 
 MTP 流与普通贪心不是逐 token 一致：验证是一次块前向，与逐 token 解码在 bf16 下 logits 差约 0.6–1.9。代码提示在第 52 个 token 分叉，分叉点两个候选的 logit 差为 0（并列）。散文提示在第 4 个 token 分叉，差 0.375。两条流都是有效的贪心解码。
 
+
+### 在 App 里打开
+
+原生 MTP 默认关闭（opt-in）。请求里带 `"use_mtp": true`，或在模型设置里把 `native_mtp` 显式设为 `true`，纯文本、贪心（temperature 0）、无 grammar 的请求就走 `Qwen4MtpTokenIterator`，深度 2（`NOVAMLX_QWEN4_MTP_DEPTH` 可改，1–7）。路由规则在 `Qwen4MtpRouting`（`Qwen4MtpRoutingTests`）：
+
+| 条件 | 结果 |
+|---|---|
+| 未请求（`use_mtp` 未设，`native_mtp` 未显式开） | 普通解码 |
+| 请求或设置里关掉 | 普通解码 |
+| temperature > 0、JSON schema / 正则 / GBNF | 普通解码 |
+| 命中前缀缓存（cache offset > 0）或 cache 无法回滚 | 普通解码 |
+| 检查点没有 `mtp.*` 头，或提示不足 2 token | 普通解码 |
+| 其余贪心文本请求 | MTP，depth 2 + bonus |
+
+带图请求仍走 VLM 路径，不用 MTP。注意模型页的 Spec Boost 开关对未设置的模型显示为"开"，但 Qwen4 的原生 MTP 只在显式打开时生效。
 ## Limits
 
 - 只支持图片；视频输入没有测。
 - BF16 权重（113.7 GB）没测，128 GB 机器装不下 bf16 专家。
-- 原生 MTP 只在进程内迭代器（`Qwen4MtpTokenIterator`，`NOVAMLX_QWEN4_MTP_DEPTH` 设深度）里跑，App 的请求仍走普通解码。散文类提示接受率低，开了反而慢。
+- 原生 MTP 在 App 里是 opt-in（见上），默认关闭：散文类提示接受率低，开了反而慢；只加速代码类提示。带图请求不走 MTP。
 - 进程内已与 mlx-lm 持平；App 流式比进程内慢约 5%（HTTP 流和 detokenize 开销）。

@@ -3,6 +3,7 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 import MLXNN
+import MLXVLM
 
 /// Greedy speculative decoding for Qwen4-35B-A3B with its native MTP head
 /// (`mtp.*`, one hyper-connection decoder layer). Follows mlx-vlm
@@ -30,6 +31,47 @@ public enum Qwen4MtpError: Error, Sendable, CustomStringConvertible {
         case .nonGreedy: "Qwen4 native MTP verifies greedily; sampling uses plain decode"
         case .promptTooShort: "Qwen4 native MTP needs a prompt of at least 2 tokens"
         }
+    }
+}
+
+/// Which requests use ``Qwen4MtpTokenIterator`` in the app. Pure decision so the
+/// route is unit-tested without a 45 GB checkpoint.
+///
+/// Opt-in: the block verify is ~2 decode steps per round, so prose prompts (low
+/// accept rate) get slower than plain decode while code prompts gain ~1.6x. A
+/// request runs MTP only when it asks for it (`use_mtp: true`, or the model's
+/// `native_mtp` switch set explicitly on) and nothing else forces serial decode.
+public enum Qwen4MtpRouting: Sendable {
+    public struct Decision: Sendable, Equatable {
+        public let enabled: Bool
+        /// Why the request stays on plain decode; nil when enabled.
+        public let reason: String?
+    }
+
+    /// `optIn`: the request asked for native MTP (`useNativeMtp == true`).
+    /// `switchOff`: the request or model switch turned native MTP off.
+    public static func decide(
+        headPresent: Bool,
+        cacheRollbackSafe: Bool,
+        temperature: Float,
+        hasGrammar: Bool,
+        optIn: Bool,
+        switchOff: Bool
+    ) -> Decision {
+        if !optIn { return Decision(enabled: false, reason: "not requested (opt-in: use_mtp / native_mtp)") }
+        if switchOff { return Decision(enabled: false, reason: "native MTP off by setting/request") }
+        if !headPresent { return Decision(enabled: false, reason: "checkpoint has no MTP head") }
+        if hasGrammar { return Decision(enabled: false, reason: "grammar request") }
+        if temperature != 0 { return Decision(enabled: false, reason: "sampling") }
+        if !cacheRollbackSafe {
+            return Decision(enabled: false, reason: "prefix cache hit or cache cannot roll back")
+        }
+        return Decision(enabled: true, reason: nil)
+    }
+
+    /// The Qwen4-35B-A3B module types that carry the `mtp.*` head.
+    public static func isQwen4(_ model: any LanguageModel) -> Bool {
+        model is Qwen4Exp || model is Qwen4ExpModel || model is Qwen4ExpTextModel
     }
 }
 
@@ -72,11 +114,12 @@ public struct Qwen4MtpTokenIterator: TokenIteratorProtocol {
             targetVerifiedTokenCount: drafted + rounds, emittedTokenCount: tokenCount)
     }
 
-    /// Drafts per round (`NOVAMLX_QWEN4_MTP_DEPTH`, default 1). mlx-vlm chains the
-    /// single released head up to 3 times.
+    /// Drafts per round (`NOVAMLX_QWEN4_MTP_DEPTH`, default 2). mlx-vlm chains the
+    /// single released head up to 3 times. Measured in `Qwen4MtpDecodeTests`:
+    /// depth 2 is the best of 1...3 on code prompts (~1.6x plain greedy).
     public static var defaultDepth: Int {
         let env = ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_MTP_DEPTH"]
-        return Swift.min(Swift.max(Int(env ?? "") ?? 1, 1), 7)
+        return Swift.min(Swift.max(Int(env ?? "") ?? 2, 1), 7)
     }
 
     /// Caches this iterator can roll back: recurrent `ArraysCache` slots are
