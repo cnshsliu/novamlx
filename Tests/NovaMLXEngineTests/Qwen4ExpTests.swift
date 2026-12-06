@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import MLX
+import MLXNN
 import MLXLLM
 import MLXLMCommon
 @testable import NovaMLXEngine
@@ -308,5 +309,48 @@ struct Qwen4ExpTests {
         let data = try JSONSerialization.data(withJSONObject: ["model_type": "qwen4_moe", "text_config": json])
         let model = try await LLMTypeRegistry.shared.createModel(configuration: data, modelType: "qwen4_moe")
         #expect(model is Qwen4ExpModel)
+    }
+
+    /// Decode (L == 1) runs the hyper-connection gates, mix and inject as compiled
+    /// kernels. They must give the same logits as the eager ops.
+    @Test("compiled decode hyper connection matches eager ops", .serialized)
+    func compiledHyperConnectionMatchesEager() throws {
+        let config = try JSONDecoder().decode(Qwen4ExpTextConfiguration.self, from: tinyTextJSON)
+        let model = Qwen4ExpModel(config)
+        let p = "model.layers.0"
+        let hcHidden = config.hiddenSize * config.hcCount
+        // mlx-lm layout switches every layer to the fused inject down projection.
+        _ = model.sanitize(weights: [
+            "\(p).attn_hyper_connection.input_mix_weight_down.weight":
+                MLXArray.ones([config.hcLowrank + config.hcCount, hcHidden]),
+        ])
+        MLXRandom.seed(7)
+        // Random bf16 weights; integer buffers (n-gram constants) stay as they are.
+        let params = model.parameters().flattened().map { key, value in
+            value.dtype.isFloatingPoint
+                ? (key, MLXRandom.normal(value.shape).asType(.bfloat16) * 0.2) : (key, value)
+        }
+        model.update(parameters: ModuleParameters.unflattened(params))
+        eval(model)
+
+        func decodeLogits() throws -> MLXArray {
+            let cache = try model.newCache(parameters: nil)
+            eval(model(MLXArray([Int32(3), 5, 7]).reshaped([1, 3]), cache: cache))
+            var last = MLXArray(0)
+            for t in [Int32(9), 11, 2] {
+                last = model(MLXArray([t]).reshaped([1, 1]), cache: cache)
+                eval(last)
+            }
+            return last.asType(.float32)
+        }
+        Qwen4ExpFused.isEnabled = false
+        defer { Qwen4ExpFused.isEnabled = true }
+        let eager = try decodeLogits()
+        Qwen4ExpFused.isEnabled = true
+        let compiled = try decodeLogits()
+        #expect(compiled.shape == eager.shape)
+        let diff = abs(compiled - eager).max().item(Float.self)
+        let scale = abs(eager).max().item(Float.self)
+        #expect(diff <= 0.02 * max(scale, 1), "max diff \(diff) vs scale \(scale)")
     }
 }

@@ -36,8 +36,8 @@ transformers 的 `Qwen4Moe*` 类都直接继承 `Qwen4Exp*`，所以 NovaMLX 复
 M4 Max 128 GB，Release 构建，模型在 PCIe SSD `/Volumes/Samsung768`：
 
 - 加载约 11 s（USB 盘 `/Volumes/WD` 上是 493–651 s）。MLX active 29,817 MB。
-- App 流式解码约 58 tok/s（800 token，每 50 token 一窗 57.8–59.0），TTFT 约 0.1 s。
-- 进程内探针（`Qwen4MoeDecodeSpeedTests`，`NOVA_Q4_DECODE=1`，Release）60.5–61.7 tok/s。同一份权重在 mlx-lm（`7b35ab5`）上，同样每 token 同步一次，是 64.5 tok/s。
+- App 流式解码约 62 tok/s（800 token，每 50 token 一窗 61.8–64.0，avgTPS 62.0–62.3），TTFT 约 0.1 s。
+- 进程内探针（`Qwen4MoeDecodeSpeedTests`，`NOVA_Q4_DECODE=1`，Release）64.4–66.4 tok/s。同一份权重在 mlx-lm（`7b35ab5`）上，同样每 token 同步一次，是 64.0–66.5 tok/s。
 
 早先记的 5.3 tok/s 是三个问题叠在一起：
 
@@ -53,8 +53,13 @@ M4 Max 128 GB，Release 构建，模型在 PCIe SSD `/Volumes/Samsung768`：
 
 同机交替测：58.0 → 61.2 tok/s（进程内），App 54 → 58 tok/s。
 
+最后两步：
+
+- mlx-swift 升到上游 main（0.33.0+8，mlx v0.32.4），并用 `Scripts/patch-mlx-bf16-scalar.swift` 让 `MLXArray(bfloat16:)` 直接按 bf16 位构造标量，不再经过 float32 + `AsType`（已提交上游 PR ml-explore/mlx-swift#534）。进程内 61 → 62–64 tok/s。
+- 解码（L == 1）时，hyper-connection 的门控（silu / 2·sigmoid）、混合（sigmoid · streams 求均值）和 inject 各编成一个 `compile` 内核（`Qwen4ExpFused`），每步 GPU 算子 5,791 → 5,071（mlx-lm 6,011）。prefill 仍走普通算子。进程内 64.4–66.4 tok/s，App 约 62 tok/s。
+
 ## Limits
 
 - 只有文本。`mlx-community/Qwen4-35B-A3B-4bit`（带视觉）和 `Qwen/Qwen4-35B-A3B`（BF16 / FP8）还没测。
 - 不加载 MTP，没有原生推测解码。
-- 与 mlx-lm 还差约 5–10%（mlx-lm 64.5 tok/s）。
+- 进程内已与 mlx-lm 持平；App 流式比进程内慢约 5%（HTTP 流和 detokenize 开销）。
