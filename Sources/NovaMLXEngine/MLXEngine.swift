@@ -1227,8 +1227,8 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
             // Re-run is cheap/idempotent for fused GDN; required if a loader skipped it.
             try? context.model.prepare()
             let compiled = (context.model as? any CompiledDecodeReporting)?.compiledDecodeSegmentCount ?? 0
-            let mtpLen = (context.model as? any MtpDrafter)?.mtpBlockSize ?? 0
-            let nativeMtp = context.model is any MtpTarget && mtpLen >= 2
+            let mtpLen = Self.mtpHeadBlock(context.model)
+            let nativeMtp = Self.isMtpTargetModel(context.model) && mtpLen >= 2
             let optIn = nativeMtp && Qwen4MtpRouting.isQwen4(context.model)
             return SendableBox((compiled, mtpLen, nativeMtp, optIn))
         }
@@ -2457,6 +2457,28 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
             processor: processor, sampler: sampler, maxTokens: maxTokens)
     }
 
+    /// Native MTP head size of a loaded model, 0 when it has none.
+    ///
+    /// This module declares its own `MtpTarget` / `MtpDrafter` (DeepSeek V4), which
+    /// shadow MLXLMCommon's inside NovaMLXEngine. An unqualified cast therefore only
+    /// ever matched DeepSeek and reported every mlx-lm head (Qwen4, Qwen3.5, HyV4)
+    /// as absent: `hasNativeMtp` was false and the Qwen4 MTP route never saw one.
+    static func mtpHeadBlock(_ model: any LanguageModel) -> Int {
+        if let drafter = model as? any MLXLMCommon.MtpDrafter {
+            return max(drafter.mtpBlockSize, NovaMtpHeadBlock(model))
+        }
+        return NovaMtpHeadBlock(model)
+    }
+
+    private static func NovaMtpHeadBlock(_ model: any LanguageModel) -> Int {
+        (model as? any MtpDrafter)?.mtpBlockSize ?? 0
+    }
+
+    /// The model can verify drafts for a native MTP head (either protocol family).
+    static func isMtpTargetModel(_ model: any LanguageModel) -> Bool {
+        model is any MLXLMCommon.MtpTarget || model is any MtpTarget
+    }
+
     /// Drop n-gram completions without touching the step when nothing repeats.
     static func banRepeatedNGrams(_ logits: MLXArray, generated: [Int], eos: Set<Int>) -> MLXArray {
         let banned = UnlimitedOCRGeneration.bannedNextTokens(generated, eos: eos)
@@ -3554,7 +3576,7 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                 } else if MtpVerifyRouting.route(
                     draftIsQwenMtpConfig: false,
                     temperature: parameters.temperature,
-                    nativeHeadMatched: model.value is any MtpTarget && draftModel.value is any MtpDrafter
+                    nativeHeadMatched: Self.isMtpTargetModel(model.value) && Self.mtpHeadBlock(draftModel.value) >= 2
                 ) == .nativeStubDisabled {
                     logNativeMtpStubDisabled(tag: "GENERATE:\(String(request.id.uuidString.prefix(8)))")
                     iterator = try TokenIterator(
@@ -3647,10 +3669,10 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                 // silently bypassed for VLM models. See VLM streaming path for the
                 // mirror fix.
                 let processorBox = ProcessorBox(processor)
-                let mtpBlock = (model.value as? any MtpDrafter)?.mtpBlockSize ?? 0
+                let mtpBlock = Self.mtpHeadBlock(model.value)
                 // Ling's head has a real verifying iterator (openDecodeIterator); the
                 // stub warning is for native heads without one.
-                if mtpBlock >= 2, model.value is any MtpTarget, !(model.value is BailingMoeV3Model) {
+                if mtpBlock >= 2, Self.isMtpTargetModel(model.value), !(model.value is BailingMoeV3Model) {
                     if request.useNativeMtp == false {
                         NovaMLXLog.info("[GENERATE:\(reqTag)] native MTP disabled by setting/request")
                     } else if MtpVerifyRouting.route(
@@ -3794,8 +3816,8 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                         draftIsQwenMtpConfig: false,
                         temperature: parameters.temperature,
                         nativeHeadMatched: request.useNativeMtp != false
-                            && !Qwen4MtpRouting.isQwen4(model.value) && model.value is any MtpTarget && !(model.value is BailingMoeV3Model)
-                            && ((model.value as? any MtpDrafter)?.mtpBlockSize ?? 0) >= 2
+                            && !Qwen4MtpRouting.isQwen4(model.value) && Self.isMtpTargetModel(model.value) && !(model.value is BailingMoeV3Model)
+                            && Self.mtpHeadBlock(model.value) >= 2
                     ) == .nativeStubDisabled {
                         logNativeMtpStubDisabled(tag: "GENERATE:\(String(request.id.uuidString.prefix(8)))")
                     }
@@ -4539,7 +4561,7 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                             } else if MtpVerifyRouting.route(
                                 draftIsQwenMtpConfig: false,
                                 temperature: parameters.temperature,
-                                nativeHeadMatched: model.value is any MtpTarget && draftModel.value is any MtpDrafter
+                                nativeHeadMatched: Self.isMtpTargetModel(model.value) && Self.mtpHeadBlock(draftModel.value) >= 2
                             ) == .nativeStubDisabled {
                                 logNativeMtpStubDisabled(tag: "STREAM:\(String(request.id.uuidString.prefix(8)))")
                                 iterator = try TokenIterator(
@@ -4588,8 +4610,8 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                                 draftIsQwenMtpConfig: false,
                                 temperature: parameters.temperature,
                                 nativeHeadMatched: request.useNativeMtp != false
-                                    && !Qwen4MtpRouting.isQwen4(model.value) && model.value is any MtpTarget && !(model.value is BailingMoeV3Model)
-                                    && ((model.value as? any MtpDrafter)?.mtpBlockSize ?? 0) >= 2
+                                    && !Qwen4MtpRouting.isQwen4(model.value) && Self.isMtpTargetModel(model.value) && !(model.value is BailingMoeV3Model)
+                                    && Self.mtpHeadBlock(model.value) >= 2
                             ) == .nativeStubDisabled {
                                 logNativeMtpStubDisabled(tag: "STREAM:\(String(request.id.uuidString.prefix(8)))")
                             }
