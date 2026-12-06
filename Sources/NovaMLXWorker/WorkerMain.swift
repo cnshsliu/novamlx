@@ -113,7 +113,8 @@ struct NovaMLXWorker {
                     }
 
                 case WorkerMessageType.unload:
-                    await handleUnload(msg, engine: engine, writer: writer)
+                    await handleUnload(
+                        msg, engine: engine, batcher: batcher, fusedScheduler: fusedScheduler, writer: writer)
 
                 case WorkerMessageType.generate:
                     group.addTask {
@@ -148,6 +149,31 @@ struct NovaMLXWorker {
         }
 
         NovaMLXLog.info("[Worker] Stdin closed, exiting")
+    }
+
+    /// Wait for in-flight generations to finish before their model goes away.
+    /// Polls: there is no per-model idle event. Gives up after `limit` so a
+    /// stuck request cannot block unloads forever.
+    static func drainActiveRequests(
+        engine: MLXEngine, batcher: ContinuousBatcher, fusedScheduler: FusedBatchScheduler,
+        modelId: String, limit: TimeInterval = 330, poll: Duration = .milliseconds(25)
+    ) async {
+        let deadline = Date().addingTimeInterval(limit)
+        var waited = false
+        while engine.currentActiveCount > 0 || batcher.activeRequests > 0
+            || fusedScheduler.activeRequestCount > 0 || batcher.queueDepth > 0
+        {
+            if Date() >= deadline {
+                NovaMLXLog.warning(
+                    "[Worker] Unload of \(modelId): requests still active after \(Int(limit))s — unloading anyway")
+                break
+            }
+            if !waited {
+                waited = true
+                NovaMLXLog.info("[Worker] Unload of \(modelId) waits for active requests to finish")
+            }
+            try? await Task.sleep(for: poll)
+        }
     }
 
     // MARK: - Load
@@ -193,11 +219,21 @@ struct NovaMLXWorker {
 
     // MARK: - Unload
 
-    private static func handleUnload(_ msg: WorkerMessage, engine: MLXEngine, writer: LineWriter) async {
+    private static func handleUnload(
+        _ msg: WorkerMessage, engine: MLXEngine, batcher: ContinuousBatcher,
+        fusedScheduler: FusedBatchScheduler, writer: LineWriter
+    ) async {
         guard let modelId = msg.modelId else { return }
         let identifier = ModelIdentifier(id: modelId, family: .other)
-        engine.unloadModel(identifier)
-        await engine.applyResourceLimits()
+        // `generate` / `stream` run as tasks on the MLX executor while this runs
+        // on the reader loop. Unloading while a generation for the model was
+        // still running hung both (no token, no `unloaded` reply), which with
+        // exclusive auto-unload froze every later request. Drain first.
+        await drainActiveRequests(engine: engine, batcher: batcher, fusedScheduler: fusedScheduler, modelId: modelId)
+        await withTaskExecutorPreference(MLXGPUExecutor.shared) {
+            engine.unloadModel(identifier)
+            await engine.applyResourceLimits()
+        }
         writer.write(WorkerMessage(type: WorkerMessageType.unloaded, modelId: modelId))
         NovaMLXLog.info("[Worker] Unloaded model: \(modelId)")
     }

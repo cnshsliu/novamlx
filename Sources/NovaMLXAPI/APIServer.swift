@@ -797,6 +797,15 @@ public final class NovaMLXAPIServer: @unchecked Sendable {
             defaultTTLSeconds: cfg.autoLoad.defaultTTLSecondsAfterAutoLoad.map { Int($0) }
         )
         self.coordinator = coordinator
+        // A request can reach the worker just after another request's exclusive
+        // load evicted its model. Reload once instead of failing (InferenceService).
+        inference.evictedModelReloader = { modelId in
+            try await coordinator.ensureLoaded(
+                modelId,
+                options: AutoLoadCoordinator.Options(
+                    evictOnConflict: cfg.autoLoad.evictOnConflict,
+                    allowDownload: cfg.autoLoad.allowDownload))
+        }
 
         let securityHeaders = SecurityHeadersMiddleware()
         let requestSizeLimit = RequestSizeLimitMiddleware(maxMB: cfg.maxRequestSizeMB)
