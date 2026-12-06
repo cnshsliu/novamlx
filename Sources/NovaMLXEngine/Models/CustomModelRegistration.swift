@@ -13,11 +13,25 @@ private func createCustom<C: Codable, M>(
 }
 
 enum CustomModelRegistration {
-    private nonisolated(unsafe) static var registered = false
+    /// The in-flight (or finished) registration. One task for every caller:
+    /// a plain "registered" flag set before the awaits let a second caller
+    /// return while the first was still between `registerModelType` calls, so
+    /// `createModel` failed with `unsupportedModelType` (seen when tests load
+    /// models concurrently, and possible for concurrent loads at startup).
+    private nonisolated(unsafe) static var registrationTask: Task<Void, Never>?
+    private static let lock = NSLock()
 
     static func ensureRegistered() async {
-        guard !registered else { return }
-        registered = true
+        let task = lock.withLock { () -> Task<Void, Never> in
+            if let task = registrationTask { return task }
+            let task = Task { await register() }
+            registrationTask = task
+            return task
+        }
+        await task.value
+    }
+
+    private static func register() async {
         await LLMTypeRegistry.shared.registerModelType(
             "bailing_hybrid",
             creator: { data in

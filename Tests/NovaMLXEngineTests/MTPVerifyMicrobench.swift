@@ -15,6 +15,10 @@ import Testing
 @Suite("MTP verify microbench")
 struct MTPVerifyMicrobenchTests {
     @Test func verifyCostBySequenceLength() async throws {
+        // Opt-in: loads a real 28.6 GB model. Ungated, five such suites loaded it
+        // concurrently in a parallel test run, their weight reads stalled and
+        // every MLX worker thread blocked on that I/O, hanging the whole target.
+        guard ProcessInfo.processInfo.environment["NOVAMLX_Q38_MTP_TESTS"] == "1" else { return }
         let modelId = "Huihui-Qwen3.8-27B-Coder390-EfficientThink-abliterated-oQ8e"
         let dir = NovaMLXPaths.directory(forModelId: modelId)
         guard FileManager.default.fileExists(atPath: dir.path) else {
