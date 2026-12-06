@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXLLM
+import MLXNN
 import MLXLMCommon
 import Testing
 
@@ -47,6 +48,22 @@ struct Qwen4MoeDecodeSpeedTests {
         let report = try await container.perform { context -> String in
             let model = context.model
             let caches = try model.newCache(parameters: nil)
+            if ProcessInfo.processInfo.environment["NOVA_Q4_DOT"] == "1" {
+                // Op histogram of one decode step (compare with mlx-lm export_to_dot).
+                var l = model(MLXArray(ids.map { Int32($0) }).reshaped(1, -1), cache: caches)
+                var t = argMax(l[0..., -1, 0...], axis: -1)
+                eval(t)
+                l = model(t.reshaped(1, 1), cache: caches)
+                t = argMax(l[0..., -1, 0...], axis: -1)
+                let dot = exportToDot([t])
+                var counts: [String: Int] = [:]
+                let re = try! NSRegularExpression(pattern: #"label ?= ?"([A-Za-z_]+)"#)
+                for m in re.matches(in: dot, range: NSRange(dot.startIndex..., in: dot)) {
+                    counts[String(dot[Range(m.range(at: 1), in: dot)!]), default: 0] += 1
+                }
+                let top = counts.sorted { $0.value > $1.value }.prefix(45).map { "\($0.key)=\($0.value)" }
+                return "Q4-DOT total=\(counts.values.reduce(0, +)) " + top.joined(separator: " ")
+            }
             if ProcessInfo.processInfo.environment["NOVA_Q4_ITER"] == "1" {
                 // Same loop the server runs (TokenIterator), greedy, server kv settings.
                 var params = GenerateParameters(
@@ -119,3 +136,4 @@ struct Qwen4KernelMicroBench {
         bench("chain20") { (0 ..< 20).reduce(x) { a, _ in sigmoid(a) } }
     }
 }
+
