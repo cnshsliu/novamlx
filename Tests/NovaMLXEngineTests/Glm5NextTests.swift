@@ -187,7 +187,16 @@ struct Glm5NextTests {
         let sanitized = model.sanitize(weights: weights)
         #expect(sanitized["\(prefix).forget_gate.f_a_proj.weight"] == nil)
         #expect(sanitized["\(prefix).f_a_proj.scales"] == nil)
-        #expect(sanitized["\(prefix).f_a_proj.weight"]?.shape == [4, 32])
+        // Regression: (8, 32) and (4, 64) pack to the same shape; the first
+        // fit used to pick 4-bit/64 and dequantize to [4, 64].
+        let flatFA = try #require(sanitized["\(prefix).f_a_proj.weight"])
+        #expect(flatFA.shape == [4, 32])
+        #expect(flatFA.dtype == .float32)
+        for row in 0..<4 {
+            for col in [0, 7, 31] {
+                #expect(abs(flatFA[row, col].item(Float.self) - 1) < 0.1)
+            }
+        }
         #expect(sanitized["\(prefix).A_log"]?.shape == [2])
         #expect(sanitized["\(prefix).dt_bias"]?.shape == [16])
         let flatFB = try #require(sanitized["\(prefix).f_b_proj.weight"])

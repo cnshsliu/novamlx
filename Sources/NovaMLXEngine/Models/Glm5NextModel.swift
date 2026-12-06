@@ -1344,14 +1344,25 @@ enum Glm5NextSanitizer {
         let packed = weight.dim(-1)
         let groups = scales.dim(-1)
         guard packed > 0, groups > 0 else { return nil }
+        // (bits, groupSize) is ambiguous from the shape alone: (8, 32) and
+        // (4, 64) both give one uint32 column per row. Take every pair that
+        // fits and keep the finest one (most bits, then the smallest group):
+        // the first fit in a fixed order read 8-bit group-32 packs as 4-bit
+        // group-64 and returned the wrong shape. (4, 64) is the same shape as
+        // (8, 32) and cannot be told apart here; the nested packs that reach
+        // this path are 8-bit group 32.
+        var best: (bits: Int, groupSize: Int)?
         for groupSize in [64, 32, 128, 16] {
             let input = groups * groupSize
             guard input > 0, (packed * 32) % input == 0 else { continue }
             let bits = packed * 32 / input
-            if [2, 3, 4, 6, 8].contains(bits) {
-                return (bits, groupSize)
+            guard [2, 3, 4, 6, 8].contains(bits) else { continue }
+            if let current = best, !(bits > current.bits || (bits == current.bits && groupSize < current.groupSize)) {
+                continue
             }
+            best = (bits, groupSize)
         }
+        return best
         return nil
     }
 
