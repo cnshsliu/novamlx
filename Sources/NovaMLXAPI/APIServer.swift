@@ -108,13 +108,23 @@ struct NovaMLXErrorMiddleware: RouterMiddleware {
             )
             return Self.jsonError(status: .badRequest, detail: detail)
         } catch {
+            // The router's "no route" is thrown as Hummingbird's HTTPError(.notFound).
+            // Reported as a generic 500 ("Hummingbird.HTTPError error 1") it reads
+            // like a server bug; keep the status the error carries.
+            let status = Self.responseStatus(for: error) ?? .internalServerError
             let detail = OpenAIErrorDetail(
-                message: error.localizedDescription,
-                type: "internal_error",
-                code: "internal_error"
+                message: status == .notFound ? "Not found: no such endpoint" : error.localizedDescription,
+                type: status == .notFound ? "invalid_request_error" : "internal_error",
+                code: status == .notFound ? "not_found" : "internal_error"
             )
-            return Self.jsonError(status: .internalServerError, detail: detail)
+            return Self.jsonError(status: status, detail: detail)
         }
+    }
+
+    /// The HTTP status an error carries (`HTTPResponseError`, e.g. the router's
+    /// not-found), nil for anything else.
+    static func responseStatus(for error: Error) -> HTTPResponse.Status? {
+        (error as? any HTTPResponseError)?.status
     }
 
     static func jsonError(
