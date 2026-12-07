@@ -17,6 +17,38 @@ struct EvictedModelErrorTests {
     }
 }
 
+@Suite("Model use count")
+struct ModelUseCountTests {
+    @Test("Use count tracks begin/end and waits for idle")
+    func countsAndWaits() async {
+        let service = ModelUseCounter()
+        let id = "org/model-use-test"
+        #expect(service.active(id) == 0)
+        await service.waitUntilIdle(id, timeout: 5)  // idle: returns at once
+        service.begin(id)
+        service.begin(id)
+        #expect(service.active(id) == 2)
+        let waiting = Task { await service.waitUntilIdle(id, timeout: 5) }
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(service.active(id) == 2, "still in use while a waiter is parked")
+        service.end(id)
+        service.end(id)
+        await waiting.value
+        #expect(service.active(id) == 0)
+    }
+
+    @Test("A stuck use cannot block eviction forever")
+    func givesUpAfterTimeout() async {
+        let service = ModelUseCounter()
+        let id = "org/model-stuck-test"
+        service.begin(id)
+        let started = Date()
+        await service.waitUntilIdle(id, timeout: 0.2)
+        #expect(Date().timeIntervalSince(started) >= 0.15)
+        service.end(id)
+    }
+}
+
 @Suite("Chat load gate")
 struct ChatLoadGateTests {
     @Test("Concurrent holders enter one at a time")

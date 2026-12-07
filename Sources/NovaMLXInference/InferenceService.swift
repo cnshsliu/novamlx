@@ -39,6 +39,54 @@ actor LoadDedup {
     }
 }
 
+/// Chat/VLM requests in flight, per resolved model id.
+///
+/// Exclusive eviction must not unload a model a request is using: the request
+/// had passed its readiness check and then failed in the worker with
+/// "Model not found". An eviction waits for the count to reach zero.
+public final class ModelUseCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var uses: [String: Int] = [:]
+
+    public init() {}
+
+    public func begin(_ modelId: String) {
+        lock.lock()
+        uses[modelId, default: 0] += 1
+        lock.unlock()
+    }
+
+    public func end(_ modelId: String) {
+        lock.lock()
+        let remaining = (uses[modelId] ?? 1) - 1
+        if remaining > 0 { uses[modelId] = remaining } else { uses.removeValue(forKey: modelId) }
+        lock.unlock()
+    }
+
+    public func active(_ modelId: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return uses[modelId] ?? 0
+    }
+
+    /// Gives up after `timeout` so a stuck stream cannot block eviction forever.
+    public func waitUntilIdle(_ modelId: String, timeout: TimeInterval, poll: Duration = .milliseconds(25)) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        var logged = false
+        while active(modelId) > 0 {
+            if Date() >= deadline {
+                NovaMLXLog.warning("[Exclusive] requests for '\(modelId)' still active after \(Int(timeout))s — unloading anyway")
+                break
+            }
+            if !logged {
+                logged = true
+                NovaMLXLog.info("[Exclusive] waiting for active requests on '\(modelId)' before unloading")
+            }
+            try? await Task.sleep(for: poll)
+        }
+    }
+}
+
 /// Serializes chat/VLM load and unload operations across requests.
 ///
 /// `LoadDedup` only coalesces loads of the *same* model. With exclusive
@@ -97,6 +145,8 @@ public final class InferenceService: @unchecked Sendable {
     private var workerNativeMtpOptInModels: Set<String> = []
     private let loadDedup = LoadDedup()
     private let chatLoadGate = ChatLoadGate()
+    /// Exclusive eviction waits on it; see ``ModelUseCounter``.
+    private let modelUses = ModelUseCounter()
     private let httpLock = NovaMLXLock()
     private var httpToEngine: [String: UUID] = [:]
     private var ttlSweepTask: Task<Void, Never>?
@@ -338,8 +388,11 @@ public final class InferenceService: @unchecked Sendable {
             let workerKind: InferenceKind = workerModelTypes[resolvedId] == .vlm ? .vlm : .llm
             let tracker = StreamTracker(model: resolvedId, kind: workerKind, metricsStore: engine.metricsStore)
             let capturedRequest = finalRequest
+            self.beginModelUse(resolvedId)
             return AsyncThrowingStream { continuation in
                 let task = Task { @Sendable in
+                    // Every exit (finish, error, cancellation) releases the model.
+                    defer { self.endModelUse(resolvedId) }
                     do {
                         var upstream = worker.sendStream(capturedRequest)
                         var iterator = upstream.makeAsyncIterator()
@@ -361,7 +414,10 @@ public final class InferenceService: @unchecked Sendable {
                                 NovaMLXLog.warning(
                                     "[Route:\(capturedRequest.id.uuidString.prefix(8))] '\(capturedRequest.model)' was evicted by another request — reloading once")
                                 self.forgetWorkerModel(capturedRequest.model)
+                                // See sendGenerateToWorker: no use held while loading.
+                                self.endModelUse(resolvedId)
                                 try await reloader(capturedRequest.model)
+                                self.beginModelUse(resolvedId)
                                 upstream = worker.sendStream(capturedRequest)
                                 iterator = upstream.makeAsyncIterator()
                             }
@@ -1038,6 +1094,8 @@ public final class InferenceService: @unchecked Sendable {
             id: id, keep: keep, sideLoaded: sideLoaded, pinned: pinned
         ) {
             NovaMLXLog.info("[Exclusive] unloading '\(id)' to keep '\(modelId)'")
+            // Never pull a model out from under a request that is using it.
+            await waitForModelIdle(id)
             // Runs inside the caller's ChatLoadGate; the gate is not reentrant.
             await unloadModel(ModelIdentifier(id: id, family: .other), acquireGate: false)
         }
@@ -1112,6 +1170,19 @@ public final class InferenceService: @unchecked Sendable {
         }.count
     }
 
+    /// A request is about to use (or is using) `modelId` on the worker.
+    public func beginModelUse(_ modelId: String) { modelUses.begin(modelId) }
+
+    /// The request finished, failed or was cancelled.
+    public func endModelUse(_ modelId: String) { modelUses.end(modelId) }
+
+    public func activeModelUses(_ modelId: String) -> Int { modelUses.active(modelId) }
+
+    /// Wait until no request is using `modelId`.
+    public func waitForModelIdle(_ modelId: String, timeout: TimeInterval = 330) async {
+        await modelUses.waitUntilIdle(modelId, timeout: timeout)
+    }
+
     /// Loads a chat model again after the worker reported it gone. Set by the API
     /// layer (it owns the model records); nil means the request fails as before.
     public var evictedModelReloader: (@Sendable (String) async throws -> Void)?
@@ -1143,17 +1214,27 @@ public final class InferenceService: @unchecked Sendable {
 
     /// Generate on the worker; once, reload and retry when the model was evicted
     /// by a concurrent exclusive load instead of failing the request.
+    /// Generate on the worker; once, reload and retry when the model was evicted
+    /// by a concurrent exclusive load instead of failing the request.
     private func sendGenerateToWorker(
         _ request: InferenceRequest, via worker: WorkerSupervisor
     ) async throws -> InferenceResult {
+        beginModelUse(request.model)
         do {
-            return try await worker.sendGenerate(request)
+            let result = try await worker.sendGenerate(request)
+            endModelUse(request.model)
+            return result
         } catch {
+            endModelUse(request.model)
             guard Self.isModelEvictedError(error), let reloader = evictedModelReloader else { throw error }
             NovaMLXLog.warning(
                 "[Route:\(request.id.uuidString.prefix(8))] '\(request.model)' was evicted by another request — reloading once")
             forgetWorkerModel(request.model)
+            // No use held while loading: the other request's eviction may be
+            // waiting for this model, and its load holds the ChatLoadGate.
             try await reloader(request.model)
+            beginModelUse(request.model)
+            defer { endModelUse(request.model) }
             return try await worker.sendGenerate(request)
         }
     }
