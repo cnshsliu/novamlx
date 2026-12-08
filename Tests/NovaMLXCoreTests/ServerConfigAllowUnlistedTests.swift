@@ -91,6 +91,10 @@ struct ResourceLimitsTests {
         #expect(ResourceLimits.isMtpModelId("mlx-community/Qwen3.8-27B-MTP-8bit"))
         #expect(ResourceLimits.isMtpModelId("org/Foo-MTP"))
         #expect(!ResourceLimits.isMtpModelId("mlx-community/Qwen3.8-27B-8bit"))
+        // oQ quants embed the head in a full chat model.
+        #expect(!ResourceLimits.isMtpModelId("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"))
+        #expect(!ResourceLimits.isMtpModelId("exalandru/Qwen4-35B-A3B-Uncensored-oQ4h-mtp"))
+        #expect(!ResourceLimits.isCompanionDraftModelId("mlx-community/Qwen4-35B-A3B-oQ3e-mtp"))
     }
 
     @Test("DFlash companion ids are not chat models")

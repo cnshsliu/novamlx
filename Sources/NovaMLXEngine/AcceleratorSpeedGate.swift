@@ -286,6 +286,13 @@ public enum AcceleratorSpeedGate {
     /// Sources are called out in each reason. Anything not listed is `ask_user`.
     private static let rules: [Rule] = [
         Rule(
+            mainHints: ["qwen4-35b-a3b"],
+            acceleratorHint: "qwen4-35b-a3b-dflash2",
+            scenario: nil,
+            decision: .autoOn,
+            reason: "Qwen4-35B-A3B with the DFlash2 drafter decoded about 125 tok/s against 67 tok/s plain on M4 Max (code prompt, greedy, 512 tokens). Output matched plain greedy (Qwen4DFlashEndToEndTests). Sampling requests stay on plain decode."
+        ),
+        Rule(
             mainHints: ["qwen3-8b"],
             acceleratorHint: "dspark_qwen3_8b_block7",
             scenario: nil,

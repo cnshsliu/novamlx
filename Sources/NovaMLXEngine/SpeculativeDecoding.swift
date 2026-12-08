@@ -227,11 +227,36 @@ public func dflashCompanionReady(modelId: String) -> Bool {
 }
 
 func adaptiveVerifyConfig(for request: InferenceRequest) -> AdaptiveVerifyConfig {
-    AdaptiveVerifyConfig.resolved(
+    var config = AdaptiveVerifyConfig.resolved(
         modeOverride: request.adaptiveVerify,
         minOverride: request.adaptiveVerifyMin,
         maxOverride: request.adaptiveVerifyMax
     )
+    let env = ProcessInfo.processInfo.environment
+    if env["NOVAMLX_ADAPTIVE_VERIFY_FIXED_COST"] == nil,
+       env["NOVAMLX_ADAPTIVE_VERIFY_MARGINAL_COST"] == nil,
+       let profile = DFlashVerifyCost.profile(forTarget: request.model)
+    {
+        config.fixedCost = profile.fixed
+        config.marginalCost = profile.marginal
+        config.slowMarginalCost = profile.marginal
+    }
+    return config
+}
+
+/// Measured verify cost per target, in units of one decode step. Qwen4-35B-A3B
+/// (M4 Max, 4-bit, compiled verify kernels): 2 rows 19 ms, 4 rows 23 ms, 7 rows
+/// 26 ms against a 15 ms step, so rows are cheap and long blocks pay off.
+/// With the default profile (2.0 + 0.40/row) it verified ~4 rows (117 tok/s);
+/// with this one it verifies more (125 tok/s on the same prompt).
+enum DFlashVerifyCost {
+    static func profile(forTarget id: String) -> (fixed: Double, marginal: Double)? {
+        let leaf = (id.split(separator: "/").last.map(String.init) ?? id).lowercased()
+        if leaf.contains("qwen4-35b-a3b") || leaf.contains("qwen4_35b_a3b") {
+            return (1.0, 0.12)
+        }
+        return nil
+    }
 }
 
 /// Running accept/reject totals for one generation. The HTTP response reads
@@ -382,7 +407,28 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
     private let calibrator: AdaptiveVerifyCalibrator?
     private var draftCache: [DFlashCtxCache]
     private var cacheBackup: [KVCache]
+    /// Trim-rollback hooks (Qwen4): recurrent slot state before the verify.
+    private var recurrentBackup: [Int: ([MLXArray], Int)] = [:]
+    private var offsetsBefore: [Int] = []
+    private var rollbackWidth = 0
     private let tap: [Int]
+    /// Drafter context takes every committed row (prompt and accepted drafts),
+    /// as oMLX feeds it. Enabled for the trim-rollback (Qwen4) hooks.
+    private var fullContext: Bool { hooks?.trimRollback == true }
+
+    /// State of every recurrent slot. MLX arrays are immutable, so holding the
+    /// references is the copy (same as `Qwen4MtpTokenIterator`).
+    /// `NOVAMLX_DFLASH_REPLAY_ROLLBACK=1` (or tests) forces restore-and-replay
+    /// instead of the in-place prefix rollback.
+    nonisolated(unsafe) static var forceReplayRollback =
+        ProcessInfo.processInfo.environment["NOVAMLX_DFLASH_REPLAY_ROLLBACK"] == "1"
+    static func recurrentSnapshot(_ cache: [KVCache]) -> [Int: ([MLXArray], Int)] {
+        var saved: [Int: ([MLXArray], Int)] = [:]
+        for (i, c) in cache.enumerated() where c is ArraysCache {
+            saved[i] = (c.state, c.offset)
+        }
+        return saved
+    }
 
     public init(
         input: LMInput,
@@ -516,17 +562,27 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         var logits = MLXArray.zeros([1, 1, 1])
         var fused = MLXArray.zeros([1, 1, 1])
         var start = 0
+        if fullContext, draftCache.isEmpty, drafter.hasBlockWeights {
+            draftCache = drafter.makeCache()
+        }
         while start < total {
             let end = Swift.min(start + chunk, total)
             let slice = prompt[0..., start ..< end]
             let step = verify(slice)
-            eval(step.logits, step.fused)
-            logits = step.logits
+            logits = step.logits[0..., (-1)..., 0...]
+            if fullContext, drafter.hasBlockWeights, end < total {
+                // Earlier chunks go straight into the drafter context; the
+                // last chunk is held back and fed with the first draft.
+                drafter.appendContext(step.fused, cache: draftCache)
+                eval(logits, draftCache.compactMap(\.keys))
+            } else {
+                eval(logits, step.fused)
+            }
             fused = step.fused
             start = end
         }
         lastLogits = logits
-        lastHidden = fused
+        lastHidden = fullContext ? fused : fused[0..., (-1)..., 0...]
         var stepLogits = logits[0..., -1, 0...]
         stepLogits = processor?.process(logits: stepLogits) ?? stepLogits
         let token = argMax(stepLogits, axis: -1).item(Int.self)
@@ -560,7 +616,8 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
             if draftCache.isEmpty { draftCache = drafter.makeCache() }
             let proposal = drafter.draftBlock(
                 anchorId: pending, targetHidden: lastHidden, cache: draftCache,
-                cap: draftBudget, marginScale: verifyConfig.marginScale)
+                cap: draftBudget, marginScale: verifyConfig.marginScale,
+                fullContext: fullContext)
             fullIDs = proposal.tokens
             confidences = proposal.confidences
         } else {
@@ -588,7 +645,16 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         }
         let verifyIds = concatenated(
             [anchor, MLXArray(drafted.map { Int32($0) }).reshaped(1, -1)], axis: 1)
-        if hooks != nil { cacheBackup = mainCache.map { $0.copy() } }
+        if let hooks {
+            if hooks.trimRollback {
+                recurrentBackup = Self.recurrentSnapshot(mainCache)
+                offsetsBefore = mainCache.map(\.offset)
+                rollbackWidth = drafted.count + 1
+                hooks.setRecording?(true)
+            } else {
+                cacheBackup = mainCache.map { $0.copy() }
+            }
+        }
         let tVerify = Date()
         let verified = verify(verifyIds)
         eval(verified.logits, verified.fused)
@@ -621,7 +687,16 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
             accepted: result.accepted
         )
         let tRoll = Date()
-        if decision.acceptNormally, hooks != nil, decision.nRejected > 0 {
+        defer { hooks?.setRecording?(false) }
+        if decision.acceptNormally, hooks != nil, decision.nRejected > 0,
+           !Self.forceReplayRollback,
+           let prefix = hooks?.prefixRollback,
+           prefix(mainCache, result.accepted + 1, rollbackWidth, offsetsBefore)
+        {
+            // Kept rows rebuilt in place from the verify capture: no replay.
+            recurrentBackup = [:]
+            rememberBonus(from: step, accepted: result.accepted)
+        } else if decision.acceptNormally, hooks != nil, decision.nRejected > 0 {
             // The verify already wrote rejected drafts into the cache. Restore
             // the snapshot and replay only the kept prefix so the bonus stays out.
             restoreMainCache()
@@ -694,7 +769,12 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
     ) {
         let bonus = Swift.min(accepted, step.logits.dim(1) - 1)
         lastLogits = step.logits[0..., bonus ..< (bonus + 1), 0...]
-        if step.fused.ndim >= 2, step.fused.dim(1) > bonus {
+        guard step.fused.ndim >= 2, step.fused.dim(1) > bonus else { return }
+        if fullContext {
+            // Rows 0...bonus are the anchor and the accepted drafts: all
+            // committed, all new context for the drafter.
+            lastHidden = step.fused[0..., 0 ..< (bonus + 1), 0...]
+        } else {
             lastHidden = step.fused[0..., bonus ..< (bonus + 1), 0...]
         }
     }
@@ -710,6 +790,21 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
     }
 
     private mutating func restoreMainCache() {
+        if hooks?.trimRollback == true {
+            // Recurrent slots back to the snapshot; attention caches drop the
+            // verify rows by trim, which also rewinds QSA index keys.
+            for (index, cache) in mainCache.enumerated() {
+                if let (state, offset) = recurrentBackup[index], let arrays = cache as? ArraysCache {
+                    arrays.state = state
+                    arrays.offset = offset
+                } else if !(cache is ArraysCache) {
+                    _ = cache.trim(rollbackWidth)
+                }
+            }
+            recurrentBackup = [:]
+            rollbackWidth = 0
+            return
+        }
         guard cacheBackup.count == mainCache.count else { return }
         for index in mainCache.indices {
             var live = mainCache[index]
@@ -891,11 +986,21 @@ public func dsparkDraftCandidates(forMainId mainId: String) -> [String] {
 
 public func dflashDraftCandidates(forMainId mainId: String) -> [String] {
     let name = modelLeaf(mainId)
-    if name.contains("dflash") || name.contains("-mtp") || name.contains("dspark") {
+    // oMLX oQ quants (`…-oQ4e-mtp`) are chat models with an embedded head.
+    let isHeadPack = name.contains("-mtp") && name.range(of: #"-oq\d"#, options: .regularExpression) == nil
+    if name.contains("dflash") || isHeadPack || name.contains("dspark") {
         return []
     }
     if name.contains("qwen3.8-27b") || name.contains("qwen3_8-27b") {
         return ["incoai/Qwen3.8-27B-DFlash2"]
+    }
+    // Qwen4-35B-A3B: 4-bit MLX drafter first (oMLX's benchmark pick), then the
+    // BF16 original. Same drafter for oQ / mlx-community / FP8 targets.
+    if name.contains("qwen4-35b-a3b") || name.contains("qwen4_35b_a3b") {
+        return [
+            "exalandru/Qwen4-35B-A3B-Dflash2-MLX-4bit",
+            "RadixArk/Qwen4-35B-A3B-Dflash2",
+        ]
     }
     return []
 }

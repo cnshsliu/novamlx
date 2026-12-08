@@ -590,7 +590,16 @@ public final class InferenceService: @unchecked Sendable {
                 NovaMLXLog.info("[SpecBoost] Skipping \(candidate.kind.rawValue) auto-inject for '\(mainId)' (MTP/DFlash off)")
                 continue
             }
-            guard isModelLoaded(candidate.acceleratorId) else { continue }
+            // DFlash2 drafters load from disk at request time (engine drafter
+            // store), so an on-disk companion counts; other kinds must be resident.
+            let ready = candidate.kind == .dflash2
+                ? dflashCompanionReady(modelId: candidate.acceleratorId)
+                : isModelLoaded(candidate.acceleratorId)
+            guard ready else { continue }
+            if candidate.kind == .dflash2, (request.temperature ?? 1) > 0 {
+                // Block accept is argmax; sampling stays on plain decode.
+                continue
+            }
             if candidate.kind == .mtp {
                 let temp = request.temperature ?? 1
                 if temp > 0 {

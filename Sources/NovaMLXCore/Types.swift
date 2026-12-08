@@ -1215,8 +1215,12 @@ public enum ResourceLimits: Sendable {
     }
 
     /// Hub/MTP draft ids are not counted as a loaded chat model for auto-exclusive.
+    /// oMLX oQ quants (`Qwen4-35B-A3B-oQ4e-mtp`) are full models that carry an
+    /// embedded MTP head, not head packs, so an `-oQ<bits>` segment exempts them.
     public static func isMtpModelId(_ id: String) -> Bool {
-        let name = (id.split(separator: "/").last.map(String.init) ?? id).uppercased()
+        let leaf = id.split(separator: "/").last.map(String.init) ?? id
+        if leaf.range(of: #"-oQ\d"#, options: .regularExpression) != nil { return false }
+        let name = leaf.uppercased()
         return name.contains("-MTP-") || name.contains("-MTP_") || name.hasSuffix("-MTP")
     }
 

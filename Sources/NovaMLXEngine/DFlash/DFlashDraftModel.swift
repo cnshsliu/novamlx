@@ -19,13 +19,19 @@ public final class DFlashCtxCache {
 
     /// Append one context block. The setters stay on this type so other
     /// modules in the file can grow the cache without a public setter.
-    func append(keys newKeys: MLXArray, values newValues: MLXArray) {
+    /// `maxLength` keeps only the newest keys (sliding-window drafter layers).
+    func append(keys newKeys: MLXArray, values newValues: MLXArray, maxLength: Int? = nil) {
         if let keys, let values {
             self.keys = concatenated([keys, newKeys], axis: 2)
             self.values = concatenated([values, newValues], axis: 2)
         } else {
             self.keys = newKeys
             self.values = newValues
+        }
+        if let maxLength, let keys = self.keys, let values = self.values, keys.dim(2) > maxLength {
+            let start = keys.dim(2) - maxLength
+            self.keys = keys[0..., 0..., start..., 0...]
+            self.values = values[0..., 0..., start..., 0...]
         }
     }
 }
@@ -209,7 +215,9 @@ final class DFlashBlockAttention: Module {
         ctxKeys = kNorm(ctxKeys.reshaped(batch, rows, nKVHeads, -1)).transposed(0, 2, 1, 3)
         ctxValues = ctxValues.reshaped(batch, rows, nKVHeads, -1).transposed(0, 2, 1, 3)
         ctxKeys = applyRotaryPosition(rope, to: ctxKeys, offset: .scalar(cache.offset))
-        cache.append(keys: ctxKeys, values: ctxValues)
+        cache.append(
+            keys: ctxKeys, values: ctxValues,
+            maxLength: isSliding ? slidingWindow.map { max($0 - 1, 1) } : nil)
         cache.offset += rows
         return (cache.keys!, cache.values!)
     }
@@ -395,15 +403,17 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
     }
 
     /// One greedy block from the loaded module tree. The caller owns `cache`.
+    /// `fullContext` feeds every row of `targetHidden` (the committed tokens since
+    /// the last call) into the context cache; otherwise only the newest row.
     public func draftBlock(
         anchorId: Int, targetHidden: MLXArray, cache: [DFlashCtxCache], cap: Int,
-        marginScale: Float = 2
+        marginScale: Float = 2, fullContext: Bool = false
     ) -> (tokens: [Int], confidences: [Float]) {
         let width = max(config.blockSize, 2)
         let masks = Array(repeating: Int32(config.maskTokenId), count: width - 1)
         let block = MLXArray([Int32(anchorId)] + masks, [1, width])
         let ctx: MLXArray
-        if targetHidden.ndim >= 2, targetHidden.dim(1) > 1 {
+        if !fullContext, targetHidden.ndim >= 2, targetHidden.dim(1) > 1 {
             ctx = targetHidden[0..., (-1)..., 0...]
         } else {
             ctx = targetHidden
@@ -449,9 +459,39 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
                 continue
             }
             let normalized = key.hasPrefix("model.") ? String(key.dropFirst("model.".count)) : key
+            // MLX conversions save the selector codebooks as `<name>.weight`.
+            if normalized.hasSuffix("_codebook.weight") {
+                filtered[String(normalized.dropLast(".weight".count))] = value
+                continue
+            }
             filtered[normalized] = value
         }
+        Self.quantizeForCheckpoint(self, weights: filtered)
         try update(parameters: ModuleParameters.unflattened(filtered), verify: [.all])
+    }
+
+    /// Affine-quantized drafters (exalandru `Qwen4-35B-A3B-Dflash2-MLX-4bit`) ship
+    /// `<path>.scales` next to packed uint32 weights. Turn exactly those Linear
+    /// layers into QuantizedLinear, with bits read from the packed width.
+    static func quantizeForCheckpoint(_ model: Module, weights: [String: MLXArray]) {
+        var specs: [String: (groupSize: Int, bits: Int)] = [:]
+        for (path, module) in model.leafModules().flattened() {
+            guard let linear = module as? Linear,
+                  let scales = weights["\(path).scales"],
+                  let packed = weights["\(path).weight"]
+            else { continue }
+            let inputs = linear.weight.dim(-1)
+            let groups = scales.dim(-1)
+            guard groups > 0, inputs % groups == 0, packed.dim(-1) > 0 else { continue }
+            let bits = packed.dim(-1) * 32 / inputs
+            guard [2, 3, 4, 5, 6, 8].contains(bits) else { continue }
+            specs[path] = (inputs / groups, bits)
+        }
+        guard !specs.isEmpty else { return }
+        quantize(model: model) { path, _ in
+            specs[path].map { ($0.groupSize, $0.bits, .affine) }
+        }
+        NovaMLXLog.info("[DFlash] drafter checkpoint is quantized: \(specs.count) linear layers")
     }
 
     private func projectCtx(_ targetHidden: MLXArray) -> MLXArray {

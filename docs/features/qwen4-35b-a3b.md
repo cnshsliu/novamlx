@@ -107,6 +107,30 @@ MTP 流与普通贪心不是逐 token 一致：验证是一次块前向，与逐
 | 其余贪心文本请求 | MTP，depth 2 + bonus |
 
 带图请求仍走 VLM 路径，不用 MTP。模型页的 Spec Boost 开关和状态接口（`native_mtp_enabled`）对 Qwen4 报告的是生效值：未设置时显示"关"，与实际路由一致（`NativeMtpPolicy`）。
+
+### DFlash2 草稿模型（默认开启）
+
+Qwen4-35B-A3B 的贪心请求（temperature 0）自动挂上 DFlash2 块草稿模型：优先用 `exalandru/Qwen4-35B-A3B-Dflash2-MLX-4bit`（386 MB，4-bit），其次是原版 BF16 的 `RadixArk/Qwen4-35B-A3B-Dflash2`。草稿模型只要在磁盘上就会挂，不必常驻；`temperature > 0` 或 `use_mtp: false` 的请求仍走普通解码。下载：`Scripts/ms-download.sh RadixArk/Qwen4-35B-A3B-Dflash2`（ModelScope，aria2c）。
+
+实现要点（与 oMLX 0.8.6 对齐）：
+
+- 抽头：`target_layer_ids` 里的 `t` 取第 `t + 1` 层 PLE 之后、混合过的 attention 输入 `[B, L, 2048]`，五个抽头拼成 10240 维（`Qwen4ExpTextModelInner.dflashForward`）。
+- 草稿上下文：prompt 和每轮接受的 token 的全部抽头行都进上下文，不只最后一行；滑窗层只保留最近 2047 行。
+- 部分接受时不重跑主干：验证时记录 GatedDeltaNet 和 PLE 的输入，`dflashRollback` 从验证前状态重算保留前缀，attention 缓存按 `trim` 截掉（QSA 索引键一起回滚）。回滚中位数从约 20 ms 降到 0.4 ms。`NOVAMLX_DFLASH_REPLAY_ROLLBACK=1` 改回快照加重放。
+- 验证块（≤16 行）也走编译过的 hyper-connection gate/mix/inject 内核。
+- 自适应验证长度按 Qwen4 实测成本（固定 1.0 + 每行 0.12 个解码步），平均验证 5 行左右。
+
+M4 Max 128 GB，Release，`Scripts/bench-decode.py`（代码提示，贪心，512 token，取中位数）：
+
+| 目标模型 | 普通解码 | 原生 MTP | DFlash2（4-bit 草稿） |
+|---|---|---|---|
+| `mlx-community/Qwen4-35B-A3B-4bit-text` | 67 tok/s | —（无 MTP 头） | 116–125 tok/s |
+| `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | 46–49 tok/s | 78 tok/s | 89 tok/s |
+| `mlx-community/Qwen4-35B-A3B-oQ3e-mtp` | 46 tok/s | — | 84 tok/s |
+
+散文提示接受率低（约 22%），DFlash2 与普通解码持平（63 对 65 tok/s）。`Qwen4DFlashEndToEndTests`（`NOVA_Q4_DFLASH_E2E=1`）核对 160 token 贪心输出与普通贪心一致，两种回滚都测；bf16 块验证与逐 token 解码在第 115 个 token 附近会因并列 logit 分叉，这与原生 MTP 相同。
+
+oQ 量化（`-oQ4e-mtp` 等）是带内置 MTP 头的完整模型，不再被当成 MTP 头包拒绝加载；它们顶层只有 tiktoken，需要在模型目录下放 `tokenizer-compat/`（`tokenizer.json` 与 4bit-text 相同）。
 ## Limits
 
 - 只支持图片；视频输入没有测。
