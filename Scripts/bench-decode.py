@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Decode-speed benchmark against a running NovaMLX (OpenAI API, port 6590).
 
-Streams a chat completion and reports TTFT and decode tok/s, measured from the
-first content token to the last (the same quantity oMLX reports as "TG tok/s").
+Streams a chat completion and reports TTFT, decode tok/s (first to last content
+chunk) and e2e tok/s (request start to stream end). Use e2e to compare servers:
+oMLX buffers its stream, which inflates the first-to-last figure.
 Token counts come from the server's usage block when present, else chunk count.
 
     NOVA_API_KEY=... Scripts/bench-decode.py --model ID [--runs 3] [--max-tokens 512]
@@ -39,6 +40,32 @@ def api_key() -> str:
     return row[0]
 
 
+def other_clients(port: int) -> int:
+    """Established connections to `port` from processes other than this one.
+
+    Another client sharing the server (e.g. a crawler) queues behind or
+    batches with the benchmark and skews it; runs wait until it is idle.
+    """
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:ESTABLISHED"],
+            capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    me = str(os.getpid())
+    rows = [l.split() for l in out.splitlines()[1:]]
+    # Client side of a connection: the NAME column is "client->server:port".
+    return sum(1 for r in rows if len(r) > 8 and r[1] != me
+               and f"->127.0.0.1:{port}" in r[8] and not r[0].startswith(("NovaMLX", "omlx", "python")))
+
+
+def wait_idle(port: int, limit_s: float = 600) -> None:
+    deadline = time.time() + limit_s
+    while other_clients(port) and time.time() < deadline:
+        time.sleep(2)
+
+
 def run_once(base: str, key: str, body: dict) -> dict:
     req = urllib.request.Request(
         f"{base}/v1/chat/completions", data=json.dumps(body).encode(),
@@ -68,12 +95,17 @@ def run_once(base: str, key: str, body: dict) -> dict:
                     first = first or now
                     last = now
                     chunks += 1
+    end = time.perf_counter()
     tokens = usage.get("completion_tokens") or chunks
     decode_s = (last - first) if first and last and last > first else 0.0
     return {
         "tokens": tokens,
         "ttft": (first - t0) if first else float("nan"),
+        # First-to-last content chunk. Servers that buffer the stream (oMLX)
+        # read high here; compare servers with e2e_tps.
         "decode_tps": (tokens - 1) / decode_s if decode_s else 0.0,
+        # Request start to stream end, prefill included (short prompts: ~0.1 s).
+        "e2e_tps": tokens / (end - t0) if end > t0 else 0.0,
         "spec": usage.get("speculation") or usage.get("nova_speculation"),
     }
 
@@ -102,15 +134,18 @@ def main() -> None:
         body["enable_thinking"] = False
     body.update(json.loads(args.extra))
     key = api_key()
+    port = int(args.base.rsplit(":", 1)[-1].split("/")[0])
     results = []
     for i in range(args.runs):
+        wait_idle(port)
         r = run_once(args.base, key, body)
         results.append(r)
         spec = f" spec={json.dumps(r['spec'])}" if r["spec"] else ""
         print(f"run{i + 1}: {r['tokens']} tok  ttft={r['ttft']:.2f}s  "
-              f"decode={r['decode_tps']:.1f} tok/s{spec}", flush=True)
+              f"decode={r['decode_tps']:.1f} e2e={r['e2e_tps']:.1f} tok/s{spec}", flush=True)
     med = statistics.median(r["decode_tps"] for r in results)
-    print(f"MEDIAN decode={med:.1f} tok/s  model={args.model} prompt={args.prompt} "
+    e2e = statistics.median(r["e2e_tps"] for r in results)
+    print(f"MEDIAN e2e={e2e:.1f} decode={med:.1f} tok/s  model={args.model} prompt={args.prompt} "
           f"extra={args.extra}")
 
 

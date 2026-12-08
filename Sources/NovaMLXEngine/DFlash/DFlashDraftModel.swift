@@ -515,9 +515,10 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
         let vocab = min(max(config.vocabSize, 1), logits.dim(-1))
         if logits.dim(-1) > vocab { logits = logits[0..., 0 ..< vocab] }
         let k = min(selector.topK, vocab)
-        let order = argSort(logits, axis: -1)
-        let start = max(logits.dim(-1) - k, 0)
-        let candidateIds = order[0..., start...].asType(.int32)
+        // Top-k set only: the lattice scores every candidate pair, so order
+        // inside the set does not matter. argPartition is O(V), argSort O(V log V).
+        let kth = logits.dim(-1) - k
+        let candidateIds = MLX.argPartition(logits, kth: kth, axis: -1)[0..., kth...].asType(.int32)
         let unary = MLX.takeAlong(logits, candidateIds, axis: -1).asType(.float32)
         let scores = selector.lattice(
             candidateIds: candidateIds, unaryLogits: unary, hidden: hidden, anchorId: anchorId)

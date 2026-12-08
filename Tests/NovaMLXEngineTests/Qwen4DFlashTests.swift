@@ -86,6 +86,7 @@ struct Qwen4DFlashEndToEndTests {
         let draftId = "exalandru/Qwen4-35B-A3B-Dflash2-MLX-4bit"
         let report = try await container.perform { context -> [String] in
             let model = context.model
+            try model.prepare()
             let input = LMInput(tokens: MLXArray(ids.map { Int32($0) }))
             let params = GenerateParameters(maxTokens: steps, temperature: 0)
             var plain = try TokenIterator(input: input, model: model, parameters: params)
@@ -112,5 +113,118 @@ struct Qwen4DFlashEndToEndTests {
             return lines
         }
         print("Q4-DFLASH-E2E " + report.joined(separator: " | "))
+    }
+}
+
+/// Verify-forward timing by row count (NOVA_Q4_VERIFY_PROF=1). Prints
+/// `Q4-VERIFY rows=R ms=…` for the DFlash verify forward on a 900-token cache.
+@Suite(.serialized)
+struct Qwen4VerifyProfileTests {
+    @Test("prints Q4-VERIFY")
+    func profile() async throws {
+        guard ProcessInfo.processInfo.environment["NOVA_Q4_VERIFY_PROF"] == "1" else { return }
+        let dir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["NOVA_Q4_MODEL"]
+            ?? "/Volumes/Samsung768/Models/mlx-community/Qwen4-35B-A3B-4bit-text")
+        await CustomModelRegistration.ensureRegistered()
+        let container = try await LLMModelFactory.shared.loadContainer(
+            from: dir, using: MLXEngine.tokenizerLoader)
+        let lines = try await container.perform { context -> [String] in
+            try context.model.prepare()
+            guard let hooks = DFlashHooks.make(model: context.model) else { return ["no hooks"] }
+            let cache = try context.model.newCache(parameters: nil)
+            let taps = [19, 23, 27, 31, 35]
+            let prompt = MLXArray((0 ..< 900).map { Int32(1000 + $0) }).reshaped(1, -1)
+            let p = hooks.verify(prompt, cache, taps)
+            eval(p.logits, p.fused)
+            var out: [String] = []
+            for rows in [1, 2, 4, 6, 8] {
+                let ids = MLXArray((0 ..< rows).map { Int32(2000 + $0) }).reshaped(1, rows)
+                var build = 0.0
+                func once() {
+                    let t0 = Date()
+                    let v = hooks.verify(ids, cache, taps)
+                    let am = argMax(v.logits[0], axis: -1)
+                    build += Date().timeIntervalSince(t0)
+                    eval(am, v.fused)
+                    for c in cache where !(c is ArraysCache) { _ = c.trim(rows) }
+                }
+                for _ in 0 ..< 3 { once() }
+                let n = 20
+                let t0 = Date()
+                for _ in 0 ..< n { once() }
+                let ms = Date().timeIntervalSince(t0) / Double(n) * 1000
+                out.append("rows=\(rows) ms=\(String(format: "%.2f", ms)) build=\(String(format: "%.2f", build / Double(n + 3) * 1000))")
+            }
+            return out
+        }
+        print("Q4-VERIFY " + lines.joined(separator: " | "))
+    }
+}
+
+/// Host cost per streamed chunk of the engine's control-token filter, on a
+/// long output (NOVA_FILTER_BENCH=1).
+@Suite struct StreamFilterCostTests {
+    @Test("prints FILTER-US")
+    func cost() {
+        guard ProcessInfo.processInfo.environment["NOVA_FILTER_BENCH"] == "1" else { return }
+        let patterns = MLXEngine.controlTokensForModel(modelId: "mlx-community/Qwen4-35B-A3B-4bit-text")
+        var acc = ""
+        var yielded = 0
+        let words = ["def", " merge", "(", "a", ":", " list", "[", "int", "]", ")", " ->", " None", ":\n", "    "]
+        let n = 4000
+        let t0 = Date()
+        for i in 0 ..< n {
+            _ = MLXEngine.filterControlInChunk(words[i % words.count], accumulated: &acc, yieldedCount: &yielded, patterns: patterns)
+        }
+        let us = Date().timeIntervalSince(t0) / Double(n) * 1e6
+        print("FILTER-US patterns=\(patterns.count) per_chunk_us=\(String(format: "%.1f", us)) chars=\(acc.count)")
+    }
+}
+
+/// Per-block cost of one 5-row verify forward (NOVA_Q4_BLOCK_PROF=1): GDN,
+/// attention, MoE, hyper-connections, lm_head, each timed alone on the real weights.
+@Suite(.serialized)
+struct Qwen4BlockProfileTests {
+    @Test("prints Q4-BLOCK")
+    func profile() async throws {
+        guard ProcessInfo.processInfo.environment["NOVA_Q4_BLOCK_PROF"] == "1" else { return }
+        let dir = URL(fileURLWithPath: "/Volumes/Samsung768/Models/mlx-community/Qwen4-35B-A3B-4bit-text")
+        await CustomModelRegistration.ensureRegistered()
+        let container = try await LLMModelFactory.shared.loadContainer(
+            from: dir, using: MLXEngine.tokenizerLoader)
+        let report = try await container.perform { context -> String in
+            try context.model.prepare()
+            guard let text = DFlashHooks.qwen4Text(context.model) else { return "no text" }
+            return Qwen4ExpProfiling.profileBlocks(text, rows: Int(ProcessInfo.processInfo.environment["NOVA_Q4_ROWS"] ?? "") ?? 5)
+        }
+        print("Q4-BLOCK " + report)
+    }
+}
+
+@Suite struct MoEVerifyGatherTests {
+    @Test("Expert-grouped verify gather equals gather_qmm bit for bit (2..8 rows)")
+    func matchesGatherQmm() throws {
+        let experts = 16, hidden = 512, inter = 128, topK = 4
+        func glu() -> SwitchGLU {
+            let g = SwitchGLU(inputDims: hidden, hiddenDims: inter, numExperts: experts, bias: false)
+            quantize(model: g, groupSize: 64, bits: 4)
+            return g
+        }
+        MLXRandom.seed(7)
+        let plain = glu()
+        let fused = glu()
+        fused.update(parameters: plain.parameters())
+        #expect(fused.fuseGateUp())
+        for rows in [1, 2, 5, 8] {
+            let x = (MLXRandom.normal([1, rows, hidden]) * 0.5).asType(.bfloat16)
+            let idx = MLXRandom.randInt(0 ..< experts, [1, rows, topK]).asType(.uint32)
+            MoEVerifyGather.isEnabled = false
+            let ref = plain(x, idx)
+            MoEVerifyGather.isEnabled = true
+            let out = fused(x, idx)
+            eval(ref, out)
+            #expect(out.shape == ref.shape, "rows \(rows)")
+            #expect(MLX.arrayEqual(out, ref).item(Bool.self), "rows \(rows) differs")
+        }
     }
 }

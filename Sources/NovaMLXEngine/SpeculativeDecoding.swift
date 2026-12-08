@@ -853,6 +853,10 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
     }
 
     private func argmaxRows(_ logits: MLXArray) -> [Int] {
+        if processor == nil {
+            // One argmax over all rows and one host read, not one sync per row.
+            return argMax(logits[0], axis: -1).asArray(Int32.self).map(Int.init)
+        }
         var argmax = [Int]()
         let seq = logits.dim(1)
         for i in 0 ..< seq {
