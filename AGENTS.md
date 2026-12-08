@@ -37,10 +37,10 @@ Key library targets:
 
 **Always use `./build.sh`** instead of raw `swift build`. The wrapper applies dependency patches, compiles MLX Metal shaders, and syncs built binaries to the app bundle. See the script header for details.
 
+**Release only (user rule, 2026-12-08).** Build the app with `./build.sh -c release` and run tests with `Scripts/test-release.sh [--filter …]`. Do not build or run Debug: `./build.sh` with no `-c` and `./build.sh test` both build Debug. A Debug worker in `dist/` decodes several times slower (Qwen4-35B-A3B: about 10–15 against 67 tok/s), so speed numbers taken on Debug are wrong.
+
 ```bash
-# Build (debug is default)
-./build.sh
-./build.sh -c debug
+# Build (Release; the script's own default is Debug, do not use it)
 ./build.sh -c release
 ./build.sh release          # shorthand for -c release
 
@@ -50,9 +50,9 @@ NOVAMLX_SKIP_DIST_SYNC=1 ./build.sh -c release
 # Package the app bundle + DMG + tarball (first time or after major changes)
 Scripts/package.sh
 
-# Run tests
-swift test
-swift test --filter <TestName>
+# Run tests (Release; builds tests with -c release and handles mlx.metallib)
+Scripts/test-release.sh
+Scripts/test-release.sh --filter <TestName>
 
 # Run E2E model tests (loads all downloaded models, runs 4 API tests each)
 Scripts/test-all-models.sh
