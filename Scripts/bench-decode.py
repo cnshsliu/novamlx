@@ -61,6 +61,8 @@ def other_clients(port: int) -> int:
 
 
 def wait_idle(port: int, limit_s: float = 600) -> None:
+    if os.environ.get("BENCH_NO_IDLE_WAIT") == "1":
+        return
     deadline = time.time() + limit_s
     while other_clients(port) and time.time() < deadline:
         time.sleep(2)

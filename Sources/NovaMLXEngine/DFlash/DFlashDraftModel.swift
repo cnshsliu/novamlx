@@ -518,13 +518,31 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
         // Top-k set only: the lattice scores every candidate pair, so order
         // inside the set does not matter. argPartition is O(V), argSort O(V log V).
         let kth = logits.dim(-1) - k
-        let candidateIds = MLX.argPartition(logits, kth: kth, axis: -1)[0..., kth...].asType(.int32)
+        let candidateIds = Self.topKIndices(logits, k: k) ?? MLX.argPartition(logits, kth: kth, axis: -1)[0..., kth...].asType(.int32)
         let unary = MLX.takeAlong(logits, candidateIds, axis: -1).asType(.float32)
         let scores = selector.lattice(
             candidateIds: candidateIds, unaryLogits: unary, hidden: hidden, anchorId: anchorId)
         let walked = selector.walkGreedyDetail(
             scores: scores, candidateIds: candidateIds, marginScale: marginScale)
         return (tokens: walked.ids, confidences: walked.confidences)
+    }
+
+    /// Top-k column ids of `[rows, V]` as a set (oMLX `_chunked_top_k`): pick the
+    /// k chunks of 128 with the largest maxima, then the k largest inside them.
+    /// Any top-k entry lies in a chunk whose max is in the top k, so the set is
+    /// exact (ties aside). Far cheaper than a partition over 248k entries.
+    static func topKIndices(_ logits: MLXArray, k: Int) -> MLXArray? {
+        let chunk = 128
+        let vocab = logits.dim(-1)
+        guard logits.ndim == 2, k <= 64, vocab % chunk == 0, vocab >= 64 * chunk else { return nil }
+        let rows = logits.dim(0)
+        let blocks = logits.reshaped(rows, vocab / chunk, chunk)
+        let maxima = blocks.max(axis: -1)
+        let best = MLX.argPartition(-maxima, kth: k - 1, axis: -1)[0..., ..<k]
+        let cand = MLX.takeAlong(blocks, best.expandedDimensions(axis: -1), axis: 1)
+        let pick = MLX.argPartition(-cand.reshaped(rows, k * chunk), kth: k - 1, axis: -1)[0..., ..<k]
+        let picked = MLX.takeAlong(best, pick.floorDivide(chunk), axis: -1)
+        return (picked * chunk + pick % chunk).asType(.int32)
     }
 
     /// Argmax ids plus a top-2 margin confidence on each row of `[steps, vocab]`.

@@ -271,3 +271,67 @@ struct Qwen4FusedMoETests {
         for l in lines { print("Q4-FUSED-MOE " + l) }
     }
 }
+
+/// Drafter block cost by context length (NOVA_Q4_DRAFT_PROF=1).
+@Suite(.serialized)
+struct Qwen4DraftProfileTests {
+    @Test("prints Q4-DRAFT")
+    func profile() throws {
+        guard ProcessInfo.processInfo.environment["NOVA_Q4_DRAFT_PROF"] == "1" else { return }
+        let dir = NovaMLXPaths.directory(forModelId: "exalandru/Qwen4-35B-A3B-Dflash2-MLX-4bit")
+        let config = try NovaMLXEngine.DFlashConfig.fromJSON(Data(contentsOf: dir.appendingPathComponent("config.json")))
+        let model = DFlashDraftModel(config)
+        model.loadSpeculativeWeightsIfPresent(at: dir)
+        let embed = Embedding(embeddingCount: config.vocabSize, dimensions: config.hiddenSize)
+        let head = Linear(config.hiddenSize, config.vocabSize, bias: false)
+        quantize(model: head, groupSize: 64, bits: 4)
+        model.bind(embed: embed, lmHead: { head($0) })
+        let cache = model.makeCache()
+        let taps = config.targetLayerIds.count * config.hiddenSize
+        var out: [String] = []
+        let ctx0 = MLXRandom.normal([1, 900, taps]).asType(.bfloat16)
+        _ = model.draftBlock(anchorId: 1000, targetHidden: ctx0, cache: cache, cap: 7, fullContext: true)
+        for _ in 0 ..< 5 {
+            let c = MLXRandom.normal([1, 4, taps]).asType(.bfloat16)
+            _ = model.draftBlock(anchorId: 1000, targetHidden: c, cache: cache, cap: 7, fullContext: true)
+        }
+        let n = 40
+        let t0 = Date()
+        for _ in 0 ..< n {
+            let c = MLXRandom.normal([1, 4, taps]).asType(.bfloat16)
+            eval(c)
+            _ = model.draftBlock(anchorId: 1000, targetHidden: c, cache: cache, cap: 7, fullContext: true)
+        }
+        out.append(String(format: "block ms=%.2f ctx=%d", Date().timeIntervalSince(t0) / Double(n) * 1000, cache[0].offset))
+        // Same block with the context already appended (no new rows): drafter forward + selector only.
+        let empty = MLXRandom.normal([1, 1, taps]).asType(.bfloat16)
+        eval(empty)
+        let t1 = Date()
+        for _ in 0 ..< n {
+            _ = model.draftBlock(anchorId: 1000, targetHidden: empty, cache: cache, cap: 7, fullContext: true)
+        }
+        out.append(String(format: "oneRow ms=%.2f", Date().timeIntervalSince(t1) / Double(n) * 1000))
+        print("Q4-DRAFT " + out.joined(separator: " "))
+    }
+}
+
+@Suite struct DFlashTopKTests {
+    @Test("Chunked top-k returns the same set as a full partition")
+    func sameSet() {
+        MLXRandom.seed(3)
+        for _ in 0 ..< 5 {
+            let logits = MLXRandom.normal([7, 248_320]).asType(.bfloat16)
+            let k = 16
+            guard let fast = DFlashDraftModel.topKIndices(logits, k: k) else {
+                Issue.record("no chunked path"); return
+            }
+            let kth = logits.dim(-1) - k
+            let ref = MLX.argPartition(logits, kth: kth, axis: -1)[0..., kth...].asType(.int32)
+            // Same selected values (bf16 ties may pick a different index of equal value).
+            let a = MLX.sorted(MLX.takeAlong(logits, fast, axis: -1), axis: -1)
+            let b = MLX.sorted(MLX.takeAlong(logits, ref, axis: -1), axis: -1)
+            eval(a, b)
+            #expect(MLX.arrayEqual(a, b).item(Bool.self))
+        }
+    }
+}

@@ -671,11 +671,19 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         }
         let tVerify = Date()
         let verified = verify(verifyIds)
-        eval(verified.logits, verified.fused)
+        // Greedy accept needs only the row argmaxes: evaluate them with the
+        // verify (one GPU round trip) instead of after it.
+        let rowArgmax = processor == nil ? argMax(verified.logits[0], axis: -1) : nil
+        if let rowArgmax {
+            eval(rowArgmax, verified.fused)
+        } else {
+            eval(verified.logits, verified.fused)
+        }
         let verifyMs = Date().timeIntervalSince(tVerify) * 1000
         finishRound(
             drafted: drafted, step: verified, draftMs: draftMs, verifyMs: verifyMs,
-            draftLen: fullIDs.count, rawConfidences: confidences)
+            draftLen: fullIDs.count, rawConfidences: confidences,
+            precomputedArgmax: rowArgmax.map { $0.asArray(Int32.self).map(Int.init) })
     }
 
     /// Accept a verified block. The `DFlashTarget` path uses `dflashRollback`.
@@ -688,10 +696,11 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         draftMs: Double,
         verifyMs: Double,
         draftLen: Int,
-        rawConfidences: [Float]
+        rawConfidences: [Float],
+        precomputedArgmax: [Int]? = nil
     ) {
         let tAccept = Date()
-        let argmax = argmaxRows(step.logits)
+        let argmax = precomputedArgmax ?? argmaxRows(step.logits)
         let result = DFlashAccept.greedy(drafted: drafted, targetArgmax: argmax)
         let acceptMs = Date().timeIntervalSince(tAccept) * 1000
         let decision = DFlashBlockCheck.decide(
