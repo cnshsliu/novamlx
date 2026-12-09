@@ -8,9 +8,9 @@ import NovaMLXUtils
 // MARK: - Compiled decode reporting
 
 /// Models that publish how many single-token decode segments `mlx-swift-lm` compiled.
-public protocol CompiledDecodeReporting: AnyObject {
-    var compiledDecodeSegmentCount: Int { get }
-}
+/// The conformance lives on the model types in MLXLMCommon; a second protocol here
+/// would hide that one and make the cast in `MLXEngine` always fail.
+public typealias CompiledDecodeReporting = MLXLMCommon.CompiledDecodeReporting
 
 // MARK: - DFlash target
 
@@ -467,6 +467,11 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         let cache: [(MLXArray?, MLXArray?, Int)]
         let rows: Int
     }
+    /// Prompt-lookup drafts (oMLX `context_copy`): copied runs beat the learned
+    /// drafter on repeated text (code being edited, quoted files).
+    private var lookup = PromptLookupDraft()
+    nonisolated(unsafe) static var lookupEnabled =
+        ProcessInfo.processInfo.environment["NOVAMLX_DFLASH_LOOKUP"] != "0"
     private var pendingPredraft: Predraft?
     /// Set by `finishRound` when the round accepted every draft.
     private var predraftUsable = false
@@ -655,6 +660,9 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         processor?.didSample(token: MLXArray([Int32(token)]))
         pending = token
         pendingTokens = [token]
+        if Self.lookupEnabled, fullContext {
+            lookup.reset(prompt: input.text.tokens.asArray(Int32.self).map(Int.init) + [token])
+        }
     }
 
     mutating func speculateRound() {
@@ -679,7 +687,16 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         let anchor = MLXArray([Int32(pending)]).reshaped(1, 1)
         let fullIDs: [Int]
         let confidences: [Float]
-        if let p = pendingPredraft, predraftUsable {
+        let copied = Self.lookupEnabled && fullContext
+            ? lookup.propose(limit: Swift.min(draftBudget, PromptLookupDraft.maxCopy)) : []
+        if !copied.isEmpty {
+            // A copy is a verbatim repeat of an earlier run, so it gets full
+            // confidence and is verified whole.
+            pendingPredraft = nil
+            predraftUsable = false
+            fullIDs = copied
+            confidences = [Float](repeating: 1, count: copied.count)
+        } else if let p = pendingPredraft, predraftUsable {
             // Last round accepted in full: the block is already drafted.
             pendingPredraft = nil
             predraftUsable = false
@@ -858,6 +875,11 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         totalProposed += drafted.count
         if decision.acceptNormally, !result.committed.isEmpty {
             totalAccepted += result.accepted
+            if Self.lookupEnabled, fullContext {
+                // Index what this round committed and score the copy for the next.
+                lookup.extend(committed: result.committed)
+                lookup.observe(accepted: result.accepted, drafted: drafted.count)
+            }
             pendingTokens.append(contentsOf: result.committed)
             if let last = result.committed.last {
                 pending = last

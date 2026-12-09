@@ -548,3 +548,25 @@ struct Qwen4PrefillBlockTests {
         #expect(dr == 0)
     }
 }
+
+@Suite struct PromptLookupDraftTests {
+    @Test("Lookup proposes the tokens after a repeated tail")
+    func proposes() {
+        var d = PromptLookupDraft(wideWindow: true)
+        let block = Array(100 ..< 140)  // 40-token run
+        d.reset(prompt: [1, 2, 3] + block + [7, 8])
+        // Tail = last 12 tokens of `block`; the earlier copy follows with block[28..].
+        d.extend(committed: Array(block.suffix(12)))
+        let copy = d.propose(limit: 7)
+        print("LOOKUP copy=\(copy)")
+        #expect(!copy.isEmpty)
+        #expect(copy.count <= 7)
+    }
+
+    @Test("No proposal without a long enough match")
+    func noMatch() {
+        var d = PromptLookupDraft()
+        d.reset(prompt: [1, 2, 3, 4, 5])
+        #expect(d.propose(limit: 7).isEmpty)
+    }
+}
