@@ -1296,6 +1296,29 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
                     NovaMLXLog.info(
                         "[Engine] warm-up for \(config.identifier.id): weights paged in and kernels compiled in \(String(format: "%.1f", Date().timeIntervalSince(warmupStart)))s"
                     )
+                    // DFlash2 targets: run one short speculative generation so the
+                    // drafter weights page in and the verify / drafter kernels
+                    // compile now, not on the first request (+130 ms draft there).
+                    if ProcessInfo.processInfo.environment["NOVAMLX_SKIP_DFLASH_WARMUP"] == nil,
+                       let draftId = NovaMLXEngine.dflashDraftCandidates(forMainId: config.identifier.id)
+                           .first(where: { dflashCompanionReady(modelId: $0) })
+                    {
+                        let t0 = Date()
+                        MLXGPUExecutor.shared.sync {
+                            let params = GenerateParameters(maxTokens: 24, temperature: 0)
+                            let input = LMInput(tokens: MLXArray((0 ..< 24).map { Int32(1000 + $0) }))
+                            if var it = try? openDFlashIterator(
+                                model: model, draftModelId: draftId, input: input, cache: nil,
+                                parameters: params, processor: nil, promptTokenCount: 24,
+                                logTag: "WARMUP")
+                            {
+                                while it.next() != nil {}
+                            }
+                        }
+                        NovaMLXLog.info(
+                            "[Engine] DFlash2 warm-up for \(config.identifier.id) with \(draftId) in \(String(format: "%.2f", Date().timeIntervalSince(t0)))s"
+                        )
+                    }
                 } catch {
                     NovaMLXLog.warning("[Engine] warm-up skipped for \(config.identifier.id): \(error.localizedDescription)")
                 }

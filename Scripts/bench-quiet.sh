@@ -39,7 +39,18 @@ for i in $(seq 1 "$runs"); do
 	PAUSED=$(clients | sort -u | tr '\n' ' ')
 	[ -n "$PAUSED" ] && kill -STOP $PAUSED 2>/dev/null
 	for _ in $(seq 1 300); do [ "$(active)" = "0" ] && break; sleep 1; done
+	# Clients may spawn new processes mid-run; keep pausing them.
+	( while true; do
+		more=$(clients | sort -u | tr '\n' ' ')
+		[ -n "$more" ] && kill -STOP $more 2>/dev/null
+		echo "$more" >> /tmp/bench-quiet-paused.$$
+		sleep 0.5
+	  done ) &
+	watcher=$!
 	timeout 300 Scripts/bench-decode.py --runs 1 "${args[@]}" 2>&1 | grep '^run1' | sed "s/^run1/run$i/"
+	kill $watcher 2>/dev/null; wait $watcher 2>/dev/null
+	PAUSED="$PAUSED $(cat /tmp/bench-quiet-paused.$$ 2>/dev/null | tr '\n' ' ')"
+	rm -f /tmp/bench-quiet-paused.$$
 	resume
 	sleep 2
 done
