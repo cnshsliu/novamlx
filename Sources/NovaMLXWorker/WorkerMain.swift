@@ -328,6 +328,27 @@ struct NovaMLXWorker {
         var firstTokenLogged = false
         let workerStreamStart = ContinuousClock.now
 
+        // Tokens are written in frames of up to `tokenBatch` so a speculative
+        // round's 3-5 tokens share one JSON encode and pipe write (one frame per
+        // token measured about 0.5 ms of the worker/host pair). The first token
+        // is sent alone so TTFT is unaffected.
+        var batch: [Token] = []
+        var batchFirst = ContinuousClock.now
+        let tokenBatch = Int(ProcessInfo.processInfo.environment["NOVAMLX_TOKEN_BATCH"] ?? "") ?? 6
+        let batchWindow = Double(ProcessInfo.processInfo.environment["NOVAMLX_TOKEN_BATCH_MS"] ?? "") ?? 6
+        func flush() {
+            guard !batch.isEmpty else { return }
+            if batch.count == 1 {
+                writer.write(WorkerMessage(
+                    type: WorkerMessageType.token, requestId: msg.requestId, token: batch[0]))
+            } else {
+                writer.write(WorkerMessage(
+                    type: WorkerMessageType.tokens, requestId: msg.requestId, tokens: batch))
+            }
+            batch.removeAll(keepingCapacity: true)
+            batchFirst = ContinuousClock.now
+        }
+
         do {
             for try await token in tokenStream {
                 completionTokens += 1
@@ -349,12 +370,16 @@ struct NovaMLXWorker {
                 if let pt = token.promptTokens {
                     promptTokens = pt
                 }
-                writer.write(WorkerMessage(
-                    type: WorkerMessageType.token,
-                    requestId: msg.requestId,
-                    token: token
-                ))
+                if batch.isEmpty { batchFirst = ContinuousClock.now }
+                batch.append(token)
+                let waited = ContinuousClock.now - batchFirst
+                let waitedMs = Double(waited.components.seconds) * 1000
+                    + Double(waited.components.attoseconds) / 1e15
+                if completionTokens == 1 || batch.count >= max(tokenBatch, 1) || waitedMs >= batchWindow {
+                    flush()
+                }
             }
+            flush()
 
             writer.write(WorkerMessage(
                 type: WorkerMessageType.done,

@@ -162,6 +162,7 @@ public struct WorkerMessage: Codable, Sendable {
     public let request: CodableInferenceRequest?
     public let result: InferenceResult?
     public let token: Token?
+    public let tokens: [Token]?
     public let finishReason: FinishReason?
     public let promptTokens: Int?
     public let completionTokens: Int?
@@ -192,6 +193,7 @@ public struct WorkerMessage: Codable, Sendable {
         request: CodableInferenceRequest? = nil,
         result: InferenceResult? = nil,
         token: Token? = nil,
+        tokens: [Token]? = nil,
         finishReason: FinishReason? = nil,
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
@@ -219,6 +221,7 @@ public struct WorkerMessage: Codable, Sendable {
         self.request = request
         self.result = result
         self.token = token
+        self.tokens = tokens
         self.finishReason = finishReason
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
@@ -251,6 +254,9 @@ public enum WorkerMessageType {
     public static let stream = "stream"
     public static let result = "result"
     public static let token = "token"
+    /// Several tokens in one frame: a speculative round emits 3-5 at once and
+    /// one JSON frame per token costs about 0.5 ms of the worker/host pair.
+    public static let tokens = "tokens"
     public static let done = "done"
     public static let error = "error"
     public static let abort = "abort"

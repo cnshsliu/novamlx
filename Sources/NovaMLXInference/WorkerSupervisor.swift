@@ -681,6 +681,38 @@ public final class WorkerSupervisor: @unchecked Sendable {
                 }
             }
 
+        case WorkerMessageType.tokens:
+            var batchToYield: [Token] = []
+            var batchFirstLogged: Double? = nil
+            lock.lock()
+            if let tokens = msg.tokens, streamContinuations[requestId] != nil {
+                for token in tokens {
+                    if let fr = token.finishReason { streamFinishReasons[requestId] = fr }
+                }
+                if let start = streamDispatchStarts[requestId] {
+                    if var count = streamCompletionTokens[requestId] {
+                        count += tokens.count
+                        streamCompletionTokens[requestId] = count
+                    }
+                    if streamCompletionTokens[requestId] == tokens.count {
+                        // First frame of this request: report IPC latency once.
+                        let dur = ContinuousClock.now - start
+                        batchFirstLogged = Double(dur.components.seconds) * 1000
+                            + Double(dur.components.attoseconds) / 1e15
+                    }
+                }
+                batchToYield = tokens
+            } else if let tokens = msg.tokens, streamContinuations[requestId] == nil {
+                batchToYield = []
+            }
+            lock.unlock()
+            if let cont = streamContinuations[requestId] {
+                for token in batchToYield { cont.yield(token) }
+            }
+            if let ms = batchFirstLogged {
+                NovaMLXLog.info("[Sup:\(String(requestId.prefix(8)))] First token frame from worker after \(String(format: "%.0f", ms))ms IPC latency")
+            }
+
         case WorkerMessageType.done:
             let contToFinish: AsyncThrowingStream<Token, Error>.Continuation?
             var totalTokens = 0
