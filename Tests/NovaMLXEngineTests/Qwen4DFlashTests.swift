@@ -148,7 +148,7 @@ struct Qwen4VerifyProfileTests {
             let p = hooks.verify(prompt, cache, taps)
             eval(p.logits, p.fused)
             var out: [String] = []
-            for rows in [1, 2, 4, 6, 8] {
+            for rows in [1, 2, 4, 6, 8] + (ProcessInfo.processInfo.environment["NOVA_Q4_PREFILL"] == "1" ? [24, 57, 64, 128] : []) {
                 let ids = MLXArray((0 ..< rows).map { Int32(2000 + $0) }).reshaped(1, rows)
                 var build = 0.0
                 func once() {
@@ -333,5 +333,20 @@ struct Qwen4DraftProfileTests {
             eval(a, b)
             #expect(MLX.arrayEqual(a, b).item(Bool.self))
         }
+    }
+}
+
+@Suite struct AdaptiveVerifyFitCostTests {
+    @Test("prints FIT-MS for a full calibrator fit")
+    func cost() {
+        guard ProcessInfo.processInfo.environment["NOVA_FIT_BENCH"] == "1" else { return }
+        var samples: [AdaptiveVerifyRoundSample] = []
+        for i in 0 ..< 128 {
+            let conf = (0 ..< 7).map { _ in Float.random(in: 0.3 ... 1) }
+            samples.append(AdaptiveVerifyRoundSample(confidences: conf, accepted: i % 8, weight: 1))
+        }
+        let t0 = Date()
+        let temps = AdaptiveVerifyCalibrator.fitTemperatures(samples: samples, prior: 1, minSamples: 8)
+        print(String(format: "FIT-MS %.1f temps=%d", Date().timeIntervalSince(t0) * 1000, temps.count))
     }
 }

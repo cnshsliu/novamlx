@@ -341,8 +341,10 @@ func openDFlashIterator(
     calibrationKey: String? = nil,
     calibrator: AdaptiveVerifyCalibrator? = nil
 ) throws -> DFlashTokenIterator? {
+    let tOpen = Date()
     let drafter = dflashDrafterReady(model, draftModelId: draftModelId)
     let canTap = model is any DFlashTarget || DFlashHooks.make(model: model) != nil
+    let readyMs = Date().timeIntervalSince(tOpen) * 1000
     let promptOK = promptTokenCount <= ResourceLimits.dflashMaxPromptTokens
     let greedy = parameters.temperature <= 0
     guard greedy, promptOK, canTap, let drafter, drafter.hasSpeculativeWeights else {
@@ -377,6 +379,9 @@ func openDFlashIterator(
         calibrator: calibrator
     )
     let kind = drafter.hasBlockWeights ? "block" : "selector"
+    NovaMLXLog.info(String(
+        format: "[\(logTag)] DFlash2 open: drafter %.1f ms, prefill %.1f ms (%d tok)",
+        readyMs, iterator.promptPrefillTime * 1000, promptTokenCount))
     let activeCalibrator = calibrationKey == nil ? nil : (calibrator ?? .shared)
     let calibrationNote = activeCalibrator.map { " " + $0.summary(for: calibrationKey ?? "") } ?? ""
     NovaMLXLog.info(
