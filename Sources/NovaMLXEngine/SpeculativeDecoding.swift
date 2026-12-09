@@ -381,8 +381,9 @@ func openDFlashIterator(
     )
     let kind = drafter.hasBlockWeights ? "block" : "selector"
     NovaMLXLog.info(String(
-        format: "[\(logTag)] DFlash2 open: drafter %.1f ms, prefill %.1f ms (%d tok)",
-        readyMs, iterator.promptPrefillTime * 1000, promptTokenCount))
+        format: "[\(logTag)] DFlash2 open: drafter %.1f ms, prefill %.1f ms (%d tok) processor=%@",
+        readyMs, iterator.promptPrefillTime * 1000, promptTokenCount,
+        processor.map { String(describing: type(of: $0)) } ?? "none"))
     let activeCalibrator = calibrationKey == nil ? nil : (calibrator ?? .shared)
     let calibrationNote = activeCalibrator.map { " " + $0.summary(for: calibrationKey ?? "") } ?? ""
     NovaMLXLog.info(
@@ -702,8 +703,12 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         let tVerify = Date()
         let verified = verify(verifyIds)
         // Greedy accept needs only the row argmaxes: evaluate them with the
-        // verify (one GPU round trip) instead of after it.
-        let rowArgmax = processor == nil ? argMax(verified.logits[0], axis: -1) : nil
+        // verify (one GPU round trip) instead of after it. Turn-stop and
+        // thinking-budget processors leave logits untouched until they trip
+        // (`processorAllowsPacket`), so they take the batched path too.
+        let batchedArgmax = processor == nil
+            || FlintChatDecode.processorAllowsPacket(processor)
+        let rowArgmax = batchedArgmax ? argMax(verified.logits[0], axis: -1) : nil
         if let rowArgmax {
             eval(rowArgmax, verified.fused)
         } else {

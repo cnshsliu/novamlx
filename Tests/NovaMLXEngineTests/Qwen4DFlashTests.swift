@@ -148,6 +148,24 @@ struct Qwen4VerifyProfileTests {
             let p = hooks.verify(prompt, cache, taps)
             eval(p.logits, p.fused)
             var out: [String] = []
+            if ProcessInfo.processInfo.environment["NOVA_Q4_OPS"] == "1" {
+                for rows in [1, 5] {
+                    let ids = MLXArray((0 ..< rows).map { Int32(2000 + $0) }).reshaped(1, rows)
+                    let v = hooks.verify(ids, cache, taps)
+                    let am = argMax(v.logits[0], axis: -1)
+                    let dot = exportToDot([am, v.fused])
+                    var counts: [String: Int] = [:]
+                    let re = try! NSRegularExpression(pattern: #"label ?= ?"([A-Za-z_]+)"#)
+                    for m in re.matches(in: dot, range: NSRange(dot.startIndex..., in: dot)) {
+                        counts[String(dot[Range(m.range(at: 1), in: dot)!]), default: 0] += 1
+                    }
+                    let top = counts.sorted { $0.value > $1.value }.prefix(30).map { "\($0.key)=\($0.value)" }
+                    out.append("rows=\(rows) total=\(counts.values.reduce(0, +)) " + top.joined(separator: " "))
+                    eval(am, v.fused)
+                    for c in cache where !(c is ArraysCache) { _ = c.trim(rows) }
+                }
+                return out
+            }
             if ProcessInfo.processInfo.environment["NOVA_Q4_IDLE"] == "1" {
                 let ids = MLXArray((0 ..< 57).map { Int32(2000 + $0) }).reshaped(1, 57)
                 let beat = ProcessInfo.processInfo.environment["NOVA_Q4_BEAT_MS"].flatMap(Double.init) ?? 0
@@ -238,7 +256,11 @@ struct Qwen4BlockProfileTests {
         let report = try await container.perform { context -> String in
             try context.model.prepare()
             guard let text = DFlashHooks.qwen4Text(context.model) else { return "no text" }
-            return Qwen4ExpProfiling.profileBlocks(text, rows: Int(ProcessInfo.processInfo.environment["NOVA_Q4_ROWS"] ?? "") ?? 5)
+            let rows = Int(ProcessInfo.processInfo.environment["NOVA_Q4_ROWS"] ?? "") ?? 5
+            if ProcessInfo.processInfo.environment["NOVA_Q4_BUILD"] == "1" {
+                return Qwen4ExpProfiling.buildCost(text, rows: rows)
+            }
+            return Qwen4ExpProfiling.profileBlocks(text, rows: rows)
         }
         print("Q4-BLOCK " + report)
     }
@@ -437,5 +459,35 @@ struct Qwen4PrefillBlockTests {
             return [16, 32, 57].map { Qwen4ExpProfiling.profileBlocks(text, rows: $0) }.joined(separator: " | ")
         }
         print("Q4-PBLOCK " + r)
+    }
+}
+
+@Suite struct SwiftOpCostTests {
+    @Test("prints OP-US")
+    func cost() {
+        guard ProcessInfo.processInfo.environment["NOVA_OP_COST"] == "1" else { return }
+        let x = MLXArray.ones([1, 1, 8192]).asType(.bfloat16)
+        eval(x)
+        let n = 2200
+        var y = x
+        var t0 = Date()
+        for _ in 0 ..< n { y = y.reshaped(1, 1, 8192) }
+        let reshapeUs = Date().timeIntervalSince(t0) / Double(n) * 1e6
+        eval(y)
+        t0 = Date()
+        var z = x
+        for _ in 0 ..< n { z = z + x }
+        let addUs = Date().timeIntervalSince(t0) / Double(n) * 1e6
+        eval(z)
+        t0 = Date()
+        for _ in 0 ..< n { _ = x.dim(1) }
+        let dimUs = Date().timeIntervalSince(t0) / Double(n) * 1e6
+        t0 = Date()
+        for _ in 0 ..< n { _ = x.shape }
+        let shapeUs = Date().timeIntervalSince(t0) / Double(n) * 1e6
+        t0 = Date()
+        for _ in 0 ..< n { _ = x.dtype }
+        let dtypeUs = Date().timeIntervalSince(t0) / Double(n) * 1e6
+        print(String(format: "OP-US reshape=%.2f add=%.2f dim=%.3f shape=%.3f dtype=%.3f", reshapeUs, addUs, dimUs, shapeUs, dtypeUs))
     }
 }
