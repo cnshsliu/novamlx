@@ -342,6 +342,7 @@ func openDFlashIterator(
     calibrator: AdaptiveVerifyCalibrator? = nil
 ) throws -> DFlashTokenIterator? {
     let tOpen = Date()
+    GPUHeartbeat.shared.setModel(model)
     let drafter = dflashDrafterReady(model, draftModelId: draftModelId)
     let canTap = model is any DFlashTarget || DFlashHooks.make(model: model) != nil
     let readyMs = Date().timeIntervalSince(tOpen) * 1000
@@ -392,6 +393,29 @@ func openDFlashIterator(
 
 /// DFlash2 iterator. Refuses to start unless the path selector and local conv
 /// are installed, so a weightless stub cannot log a boost and then run plain decode.
+/// Apple GPUs drop their clock after a short idle, and the next burst runs
+/// slowly until it recovers (a 57-token Qwen4 prefill: about 90 ms warm, 280 ms
+/// after 1.5 s idle). Before a request's prefill, after an idle gap, spin a
+/// trivial kernel for `NOVAMLX_GPU_WARMUP_MS` (default 25) so the clock is up
+/// when the real work arrives (oMLX `_GpuKeepalive` does the same during
+/// expert reads). `NOVAMLX_GPU_WARMUP_MS=0` disables it.
+enum GPUClockWarmup {
+    nonisolated(unsafe) static var lastUse = Date.distantPast
+    static let budgetMs: Double =
+        Double(ProcessInfo.processInfo.environment["NOVAMLX_GPU_WARMUP_MS"] ?? "") ?? 25
+    static let idleThreshold: TimeInterval = 0.3
+
+    static func warmIfIdle() {
+        defer { lastUse = Date() }
+        guard budgetMs > 0, Date().timeIntervalSince(lastUse) > idleThreshold else { return }
+        let x = MLXArray.zeros([1 << 20], dtype: .float32)
+        let start = Date()
+        while Date().timeIntervalSince(start) * 1000 < budgetMs {
+            eval(x + 1)
+        }
+    }
+}
+
 public struct DFlashTokenIterator: TokenIteratorProtocol {
     let target: (any DFlashTarget)?
     let hooks: DFlashHooks?
@@ -571,6 +595,7 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
     }
 
     mutating func prepare(input: LMInput) throws {
+        GPUClockWarmup.warmIfIdle()
         processor?.prompt(input.text.tokens)
         var prompt = input.text.tokens
         if prompt.ndim == 1 { prompt = prompt.reshaped(1, -1) }

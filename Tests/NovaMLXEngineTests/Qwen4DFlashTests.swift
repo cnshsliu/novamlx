@@ -148,6 +148,38 @@ struct Qwen4VerifyProfileTests {
             let p = hooks.verify(prompt, cache, taps)
             eval(p.logits, p.fused)
             var out: [String] = []
+            if ProcessInfo.processInfo.environment["NOVA_Q4_IDLE"] == "1" {
+                let ids = MLXArray((0 ..< 57).map { Int32(2000 + $0) }).reshaped(1, 57)
+                let beat = ProcessInfo.processInfo.environment["NOVA_Q4_BEAT_MS"].flatMap(Double.init) ?? 0
+                for idle in [0.0, 0.5, 1.0, 2.0, 3.0] {
+                    var t: [Double] = []
+                    for _ in 0 ..< 3 {
+                        if ProcessInfo.processInfo.environment["NOVA_Q4_BEAT_ONEROW"] == "1" {
+                            // Heartbeat = a real 1-row forward (touches every weight).
+                            let end = Date().addingTimeInterval(idle)
+                            let one = MLXArray([Int32(3000)]).reshaped(1, 1)
+                            while Date() < end {
+                                let v = hooks.verify(one, cache, taps); eval(v.logits)
+                                for c in cache where !(c is ArraysCache) { _ = c.trim(1) }
+                                usleep(useconds_t(max(beat, 1) * 1000))
+                            }
+                        } else if beat > 0 {
+                            let end = Date().addingTimeInterval(idle)
+                            let z = MLXArray.zeros([64], dtype: .float32)
+                            while Date() < end { eval(z + 1); usleep(useconds_t(beat * 1000)) }
+                        } else {
+                            usleep(useconds_t(idle * 1_000_000))
+                        }
+                        let t0 = Date()
+                        let v = hooks.verify(ids, cache, taps)
+                        eval(v.logits, v.fused)
+                        t.append(Date().timeIntervalSince(t0) * 1000)
+                        for c in cache where !(c is ArraysCache) { _ = c.trim(57) }
+                    }
+                    out.append("idle=\(idle) ms=\(t.map { String(format: "%.0f", $0) }.joined(separator: ","))")
+                }
+                return out
+            }
             for rows in [1, 2, 4, 6, 8] + (ProcessInfo.processInfo.environment["NOVA_Q4_PREFILL"] == "1" ? [24, 57, 64, 128] : []) {
                 let ids = MLXArray((0 ..< rows).map { Int32(2000 + $0) }).reshaped(1, rows)
                 var build = 0.0
@@ -387,5 +419,23 @@ struct Qwen4DraftProfileTests {
             #expect(full.isCausalDrafter)
             #expect(a.tokens == b.tokens, Comment(rawValue: "cap \(cap): \(a.tokens) vs \(b.tokens)"))
         }
+    }
+}
+
+/// Block timings for prefill-sized row counts (NOVA_Q4_PREFILL_BLOCK=1).
+@Suite(.serialized)
+struct Qwen4PrefillBlockTests {
+    @Test("prints Q4-PBLOCK")
+    func profile() async throws {
+        guard ProcessInfo.processInfo.environment["NOVA_Q4_PREFILL_BLOCK"] == "1" else { return }
+        let dir = URL(fileURLWithPath: "/Volumes/Samsung768/Models/mlx-community/Qwen4-35B-A3B-4bit-text")
+        await CustomModelRegistration.ensureRegistered()
+        let container = try await LLMModelFactory.shared.loadContainer(from: dir, using: MLXEngine.tokenizerLoader)
+        let r = try await container.perform { context -> String in
+            try context.model.prepare()
+            guard let text = DFlashHooks.qwen4Text(context.model) else { return "no text" }
+            return [16, 32, 57].map { Qwen4ExpProfiling.profileBlocks(text, rows: $0) }.joined(separator: " | ")
+        }
+        print("Q4-PBLOCK " + r)
     }
 }

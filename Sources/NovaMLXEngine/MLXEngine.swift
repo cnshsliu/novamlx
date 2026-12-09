@@ -1648,6 +1648,8 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
     // concern that does not apply to Apple Silicon. Verified 2026-05-06: back-to-back unload→load of
     // 20GB models succeeds without any explicit wait.
     public func unloadModel(_ identifier: ModelIdentifier) {
+        // The GPU heartbeat holds the last decoded model; let it go first.
+        GPUHeartbeat.shared.clearModel()
         if let container = pool.get(identifier.id),
            let ticket = container.wiredReservationTicket {
             Task { await ticket.end() }

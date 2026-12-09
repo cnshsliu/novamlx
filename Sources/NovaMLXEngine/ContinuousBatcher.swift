@@ -207,7 +207,9 @@ public final class ContinuousBatcher: @unchecked Sendable {
             bytesPerToken: bytesPerToken
         )
 
+        GPUHeartbeat.shared.begin()
         defer {
+            GPUHeartbeat.shared.end()
             releaseSlot(modelId: modelId, completed: true)
             Task { await budgetTracker.release(sequenceId: request.id) }
             processQueuedStream()
@@ -245,6 +247,8 @@ public final class ContinuousBatcher: @unchecked Sendable {
 
                     let task = Task(executorPreference: MLXGPUExecutor.shared) {
                         await MLXGPUExecutor.shared.resumeOnPinnedThread()
+                        GPUHeartbeat.shared.begin()
+                        defer { GPUHeartbeat.shared.end() }
                         do {
                             let stream = self.engine.stream(request)
                             for try await token in stream {
