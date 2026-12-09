@@ -409,7 +409,11 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
         anchorId: Int, targetHidden: MLXArray, cache: [DFlashCtxCache], cap: Int,
         marginScale: Float = 2, fullContext: Bool = false
     ) -> (tokens: [Int], confidences: [Float]) {
-        let width = max(config.blockSize, 2)
+        // Causal drafters (every layer sliding/causal): a block's leading
+        // proposals do not depend on its later rows, so draft only the rows the
+        // verify can use (oMLX `_draft_batched`: block = verify_next + 2).
+        var width = max(config.blockSize, 2)
+        if Self.trimCausalBlock, isCausalDrafter { width = min(width, max(cap, 1) + 1) }
         let masks = Array(repeating: Int32(config.maskTokenId), count: width - 1)
         let block = MLXArray([Int32(anchorId)] + masks, [1, width])
         let ctx: MLXArray
@@ -429,6 +433,26 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
             conf.append(contentsOf: [Float](repeating: 0, count: ids.count - conf.count))
         }
         return (ids, conf)
+    }
+
+    /// `NOVAMLX_DFLASH_TRIM_BLOCK=0` drafts the full trained block every round.
+    nonisolated(unsafe) static var trimCausalBlock =
+        ProcessInfo.processInfo.environment["NOVAMLX_DFLASH_TRIM_BLOCK"] != "0"
+
+    /// Every drafter layer attends causally (sliding_attention), as in the
+    /// Qwen4 DFlash2 checkpoints.
+    var isCausalDrafter: Bool {
+        !config.layerTypes.isEmpty && config.layerTypes.allSatisfy { $0 == "sliding_attention" }
+    }
+
+    /// Tests: build one block's proposal graph without evaluating it.
+    func debugBuildBlock(anchorId: Int, targetHidden: MLXArray, cache: [DFlashCtxCache], cap: Int) -> [MLXArray] {
+        let width = max(config.blockSize, 2)
+        let masks = Array(repeating: Int32(config.maskTokenId), count: width - 1)
+        let block = MLXArray([Int32(anchorId)] + masks, [1, width])
+        let p = selectBlock(block: block, targetHidden: targetHidden, cache: cache, cap: cap,
+                            anchorId: anchorId, marginScale: 2)
+        return [p.tokens, p.confidences]
     }
 
     /// Greedy draft ids from the loose selector. Empty when weights were not installed.

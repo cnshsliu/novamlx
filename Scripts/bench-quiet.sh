@@ -34,9 +34,11 @@ while [ $# -gt 0 ]; do
 done
 
 for i in $(seq 1 "$runs"); do
-	for _ in $(seq 1 60); do [ "$(active)" = "0" ] && break; sleep 1; done
+	# Stop clients first so no new request starts, then wait for the one in
+	# flight to finish (it holds the GPU), then measure.
 	PAUSED=$(clients | sort -u | tr '\n' ' ')
 	[ -n "$PAUSED" ] && kill -STOP $PAUSED 2>/dev/null
+	for _ in $(seq 1 300); do [ "$(active)" = "0" ] && break; sleep 1; done
 	timeout 300 Scripts/bench-decode.py --runs 1 "${args[@]}" 2>&1 | grep '^run1' | sed "s/^run1/run$i/"
 	resume
 	sleep 2

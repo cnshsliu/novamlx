@@ -311,6 +311,15 @@ struct Qwen4DraftProfileTests {
             _ = model.draftBlock(anchorId: 1000, targetHidden: empty, cache: cache, cap: 7, fullContext: true)
         }
         out.append(String(format: "oneRow ms=%.2f", Date().timeIntervalSince(t1) / Double(n) * 1000))
+        // Graph build only: how much of a block is host time.
+        var build = 0.0
+        for _ in 0 ..< n {
+            let tb = Date()
+            let p = model.debugBuildBlock(anchorId: 1000, targetHidden: empty, cache: cache, cap: 7)
+            build += Date().timeIntervalSince(tb)
+            eval(p)
+        }
+        out.append(String(format: "build ms=%.2f", build / Double(n) * 1000))
         print("Q4-DRAFT " + out.joined(separator: " "))
     }
 }
@@ -348,5 +357,35 @@ struct Qwen4DraftProfileTests {
         let t0 = Date()
         let temps = AdaptiveVerifyCalibrator.fitTemperatures(samples: samples, prior: 1, minSamples: 8)
         print(String(format: "FIT-MS %.1f temps=%d", Date().timeIntervalSince(t0) * 1000, temps.count))
+    }
+}
+
+@Suite struct DFlashCausalTrimTests {
+    @Test("Trimmed causal block proposes the same leading tokens",
+          .enabled(if: ProcessInfo.processInfo.environment["NOVA_Q4_DFLASH"] == "1"))
+    func sameLeading() throws {
+        let dir = NovaMLXPaths.directory(forModelId: "exalandru/Qwen4-35B-A3B-Dflash2-MLX-4bit")
+        let config = try NovaMLXEngine.DFlashConfig.fromJSON(Data(contentsOf: dir.appendingPathComponent("config.json")))
+        func make() -> NovaMLXEngine.DFlashDraftModel {
+            let m = NovaMLXEngine.DFlashDraftModel(config)
+            m.loadSpeculativeWeightsIfPresent(at: dir)
+            return m
+        }
+        MLXRandom.seed(11)
+        let embed = Embedding(embeddingCount: config.vocabSize, dimensions: config.hiddenSize)
+        let head = Linear(config.hiddenSize, config.vocabSize, bias: false)
+        let ctx = (MLXRandom.normal([1, 40, config.targetLayerIds.count * config.hiddenSize]) * 0.5).asType(.bfloat16)
+        eval(embed, head, ctx)
+        for cap in [2, 3, 5] {
+            let full = make(), short = make()
+            full.bind(embed: embed, lmHead: { head($0) })
+            short.bind(embed: embed, lmHead: { head($0) })
+            NovaMLXEngine.DFlashDraftModel.trimCausalBlock = false
+            let a = full.draftBlock(anchorId: 1000, targetHidden: ctx, cache: full.makeCache(), cap: cap, fullContext: true)
+            NovaMLXEngine.DFlashDraftModel.trimCausalBlock = true
+            let b = short.draftBlock(anchorId: 1000, targetHidden: ctx, cache: short.makeCache(), cap: cap, fullContext: true)
+            #expect(full.isCausalDrafter)
+            #expect(a.tokens == b.tokens, Comment(rawValue: "cap \(cap): \(a.tokens) vs \(b.tokens)"))
+        }
     }
 }
