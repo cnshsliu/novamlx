@@ -80,9 +80,10 @@ struct Qwen4DFlashEndToEndTests {
             from: dir, using: MLXEngine.tokenizerLoader)
         let tokenizer = await container.tokenizer
         let ids = try tokenizer.applyChatTemplate(
-            messages: [["role": "user", "content": "Write a Python function that merges two sorted lists."]],
+            messages: [["role": "user", "content": ProcessInfo.processInfo.environment["NOVA_Q4_PROMPT"]
+                ?? "Write a Python function that merges two sorted lists."]],
             tools: nil, additionalContext: ["enable_thinking": false])
-        let steps = 160
+        let steps = Int(ProcessInfo.processInfo.environment["NOVA_Q4_STEPS"] ?? "") ?? 160
         let draftId = "exalandru/Qwen4-35B-A3B-Dflash2-MLX-4bit"
         let report = try await container.perform { context -> [String] in
             let model = context.model
@@ -99,14 +100,19 @@ struct Qwen4DFlashEndToEndTests {
                 guard var it = try openDFlashIterator(
                     model: model, draftModelId: draftId, input: input, cache: nil,
                     parameters: params, processor: nil, promptTokenCount: ids.count,
-                    logTag: "TEST", verifyConfig: .resolved(modeOverride: "fixed"))
+                    logTag: "TEST", verifyConfig: .resolved(
+                        modeOverride: ProcessInfo.processInfo.environment["NOVA_Q4_VERIFY_MODE"] ?? "fixed",
+                        maxOverride: Int(ProcessInfo.processInfo.environment["NOVA_Q4_VERIFY_MAX"] ?? "")))
                 else { lines.append("no-dflash"); continue }
                 var out = [Int]()
                 let gaps = GapBox()
-                it.onSpeculationRound = { r in gaps.add(r.roundMs, r.gapMs); if r.cap == 0 { gaps.dense += 1 } }
+                it.onSpeculationRound = { r in
+                    gaps.add(r.roundMs, r.gapMs); if r.cap == 0 { gaps.dense += 1 }
+                    gaps.draft += r.draftMs; gaps.verify += r.verifyMs; gaps.accept += r.acceptMs; gaps.roll += r.rollbackMs
+                }
                 let t0 = Date()
                 while out.count < steps, let t = it.next() { out.append(t) }
-                lines.append("roundMs=\(String(format: "%.1f", gaps.round)) gapMs=\(String(format: "%.1f", gaps.gap)) bigGaps=\(gaps.big) dense=\(gaps.dense)")
+                lines.append("roundMs=\(String(format: "%.1f", gaps.round)) gapMs=\(String(format: "%.1f", gaps.gap)) bigGaps=\(gaps.big) dense=\(gaps.dense) draft=\(Int(gaps.draft)) verify=\(Int(gaps.verify)) accept=\(Int(gaps.accept)) roll=\(Int(gaps.roll))")
                 let dt = Date().timeIntervalSince(t0)
                 var rounds: [String] = []
                 _ = rounds
@@ -237,6 +243,7 @@ struct Qwen4BlockProfileTests {
 
 final class GapBox: @unchecked Sendable {
     var round = 0.0, gap = 0.0, big = 0, dense = 0
+    var draft = 0.0, verify = 0.0, accept = 0.0, roll = 0.0
     func add(_ r: Double, _ g: Double) { round += r; gap += g; if g > 5 { big += 1 } }
 }
 

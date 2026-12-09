@@ -9,6 +9,13 @@ import NovaMLXEngine
 @main
 struct NovaMLXWorker {
     static func main() async {
+        // The worker is a GUI-less child process. Without an activity
+        // assertion macOS may apply App Nap / background QoS to it, which
+        // stretches each GPU round trip of speculative decode.
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical, .idleSystemSleepDisabled],
+            reason: "NovaMLX worker inference")
+        _ = activity
         // Bind Stream.gpu's thread-local Metal encoder to the MLX pthread
         // before MLXEngine, the memory enforcer, or a load can touch it.
         MLXGPUExecutor.shared.sync {

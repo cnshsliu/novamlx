@@ -39,7 +39,7 @@ package final class MLXGPUExecutor: TaskExecutor, @unchecked Sendable {
         thread.name = "novamlx.worker.mlx"
         // Layer eval walks a deep Swift stack. The 512 KiB default is tight.
         thread.stackSize = 8 * 1024 * 1024
-        thread.qualityOfService = .userInitiated
+        thread.qualityOfService = .userInteractive
         thread.start()
     }
 
