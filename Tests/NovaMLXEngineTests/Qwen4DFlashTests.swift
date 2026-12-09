@@ -102,9 +102,14 @@ struct Qwen4DFlashEndToEndTests {
                     logTag: "TEST", verifyConfig: .resolved(modeOverride: "fixed"))
                 else { lines.append("no-dflash"); continue }
                 var out = [Int]()
+                let gaps = GapBox()
+                it.onSpeculationRound = { r in gaps.add(r.roundMs, r.gapMs); if r.cap == 0 { gaps.dense += 1 } }
                 let t0 = Date()
                 while out.count < steps, let t = it.next() { out.append(t) }
+                lines.append("roundMs=\(String(format: "%.1f", gaps.round)) gapMs=\(String(format: "%.1f", gaps.gap)) bigGaps=\(gaps.big) dense=\(gaps.dense)")
                 let dt = Date().timeIntervalSince(t0)
+                var rounds: [String] = []
+                _ = rounds
                 let firstDiff = zip(out, reference).enumerated().first { $0.element.0 != $0.element.1 }?.offset
                 lines.append("replay=\(replay) n=\(out.count) accepted=\(it.totalAccepted)/\(it.totalProposed) "
                     + "tok/s=\(String(format: "%.1f", Double(out.count) / dt)) firstDiff=\(firstDiff.map(String.init) ?? "none")")
@@ -227,4 +232,10 @@ struct Qwen4BlockProfileTests {
             #expect(MLX.arrayEqual(out, ref).item(Bool.self), "rows \(rows) differs")
         }
     }
+}
+
+
+final class GapBox: @unchecked Sendable {
+    var round = 0.0, gap = 0.0, big = 0, dense = 0
+    func add(_ r: Double, _ g: Double) { round += r; gap += g; if g > 5 { big += 1 } }
 }

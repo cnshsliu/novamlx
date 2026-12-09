@@ -26,14 +26,41 @@ stop_omlx() {
 }
 stop_nova() { killall NovaMLX 2>/dev/null; sleep 5; }
 
+# Other clients of the NovaMLX port (e.g. a crawler) share the GPU while
+# NovaMLX is measured but not while oMLX is (NovaMLX is stopped then). Pause
+# them for the NovaMLX window and resume after.
+others() {
+	lsof -nP -iTCP:6590 -sTCP:ESTABLISHED 2>/dev/null |
+		awk 'NR>1 && $1 !~ /^(NovaMLX|python|Python)/ {print $2}' | sort -u
+}
+PAUSED=""
+# Stop other clients only between their requests: wait until the server has
+# no request in flight, then SIGSTOP them so they cannot start a new one.
+busy() { curl -s --max-time 5 http://localhost:6590/v1/stats | python3 -c "import json,sys; print(json.load(sys.stdin).get('session',{}).get('activeRequests',0))" 2>/dev/null || echo 0; }
+pause_others() {
+	local pids
+	pids=$(pgrep -f "rufang/crawler" | tr '\n' ' ')
+	[ -z "$pids" ] && return 0
+	for _ in $(seq 1 120); do
+		[ "$(busy)" = "0" ] && break
+		sleep 1
+	done
+	kill -STOP $pids 2>/dev/null && PAUSED="$pids"
+	true
+}
+resume_others() { [ -n "$PAUSED" ] && kill -CONT $PAUSED 2>/dev/null; PAUSED=""; true; }
+trap resume_others EXIT
+
 for round in $(seq 1 "$ROUNDS"); do
 	stop_omlx
 	open dist/NovaMLX.app; sleep 14
 	key=$(sqlite3 ~/.nova/nova_config.db "select raw_key from api_keys where is_enabled=1 limit 1;")
 	curl -s --max-time 600 -X POST -H "Authorization: Bearer $key" -H "Content-Type: application/json" \
 		-d "{\"modelId\":\"$NOVA_MODEL\"}" http://localhost:6591/admin/models/load >/dev/null
+	sleep 3; pause_others
 	Scripts/bench-decode.py --model "$NOVA_MODEL" --runs 1 --max-tokens 64 >/dev/null 2>&1
 	echo "round $round NovaMLX: $(Scripts/bench-decode.py --model "$NOVA_MODEL" --runs "$RUNS" --max-tokens 512 2>&1 | tail -1)"
+	resume_others
 	stop_nova
 	( cd "$OMLX_SRC" && .venv/bin/omlx serve --model-dir "$OMLX_MODELS" --base-path "$OMLX_BASE" \
 		--port 8765 --no-cache >/tmp/omlx-ab.log 2>&1 & )

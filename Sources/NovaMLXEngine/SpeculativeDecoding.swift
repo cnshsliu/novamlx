@@ -30,6 +30,11 @@ public struct DFlashRoundStats: Sendable {
     /// Tokens the drafter emitted before confidence scheduling. Equals `proposed`
     /// when the whole draft is verified.
     public let draftLen: Int
+    /// Wall time of the whole round (draft start to round end); 0 when unset.
+    public var roundMs: Double = 0
+    /// Time from the previous round's end to this round's start: the caller
+    /// consuming the tokens (detokenize, stream, IPC).
+    public var gapMs: Double = 0
 
     public init(
         proposed: Int, accepted: Int, cap: Int,
@@ -49,7 +54,7 @@ public struct DFlashRoundStats: Sendable {
     public var trace: String {
         "draft=\(draftLen) verified=\(proposed) accepted=\(accepted) cap=\(cap) "
             + "draftMs=\(Self.ms(draftMs)) verifyMs=\(Self.ms(verifyMs)) "
-            + "acceptMs=\(Self.ms(acceptMs)) rollbackMs=\(Self.ms(rollbackMs))"
+            + "acceptMs=\(Self.ms(acceptMs)) rollbackMs=\(Self.ms(rollbackMs)) roundMs=\(Self.ms(roundMs)) gapMs=\(Self.ms(gapMs))"
     }
 
     private static func ms(_ value: Double) -> String {
@@ -412,6 +417,9 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
     private var offsetsBefore: [Int] = []
     private var rollbackWidth = 0
     private let tap: [Int]
+    /// Start of the current speculative round (wall-clock trace only).
+    private var roundStart = Date()
+    private var lastRoundEnd: Date?
     /// Drafter context takes every committed row (prompt and accepted drafts),
     /// as oMLX feeds it. Enabled for the trim-rollback (Qwen4) hooks.
     private var fullContext: Bool { hooks?.trimRollback == true }
@@ -532,7 +540,12 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         self.maxTokens = parameters.maxTokens
         self.tap = drafter.config.targetLayerIds.isEmpty ? [0] : drafter.config.targetLayerIds
         let maxCap = Swift.max(1, drafter.config.blockSize - 1)
-        self.capPolicy = DFlashCapPolicy(maxCap: maxCap)
+        // Qwen4 (trim-rollback hooks): a 2-row verify costs about one decode
+        // step (13 vs 12 ms) and always commits at least one token, so parking
+        // the drafter for dense steps only loses throughput.
+        self.capPolicy = hooks?.trimRollback == true
+            ? DFlashCapPolicy(maxCap: maxCap, parkBelow: 0)
+            : DFlashCapPolicy(maxCap: maxCap)
         self.verifyConfig = verifyConfig
         self.calibrationKey = calibrationKey
         self.calibrator = calibrationKey == nil ? nil : (calibrator ?? .shared)
@@ -592,6 +605,7 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
     }
 
     mutating func speculateRound() {
+        roundStart = Date()
         let budget = maxTokens.map { $0 - tokenCount } ?? (capPolicy.maxCap + 1)
         guard budget > 0 else { return }
         let probed = capPolicy.cap == 0 && capPolicy.shouldProbe
@@ -740,14 +754,17 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
                     processor?.didSample(token: MLXArray([Int32(tid)]))
                 }
             }
-            onSpeculationRound?(
-                DFlashRoundStats(
-                    proposed: drafted.count, accepted: result.accepted, cap: drafted.count,
-                    draftMs: draftMs, verifyMs: verifyMs,
-                    acceptMs: acceptMs, rollbackMs: rollbackMs,
-                    draftLen: draftLen
-                )
+            var stats = DFlashRoundStats(
+                proposed: drafted.count, accepted: result.accepted, cap: drafted.count,
+                draftMs: draftMs, verifyMs: verifyMs,
+                acceptMs: acceptMs, rollbackMs: rollbackMs,
+                draftLen: draftLen
             )
+            let end = Date()
+            stats.roundMs = end.timeIntervalSince(roundStart) * 1000
+            stats.gapMs = lastRoundEnd.map { roundStart.timeIntervalSince($0) * 1000 } ?? 0
+            lastRoundEnd = end
+            onSpeculationRound?(stats)
             return
         }
         if !decision.acceptNormally {
@@ -833,6 +850,12 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
     }
 
     private mutating func denseStep() {
+        let denseStart = Date()
+        defer {
+            if ProcessInfo.processInfo.environment["NOVAMLX_DFLASH_PROFILE"] == "1" {
+                NovaMLXLog.info(String(format: "[DFlash] dense step %.1f ms", Date().timeIntervalSince(denseStart) * 1000))
+            }
+        }
         let verifyIds = MLXArray([Int32(pending)], [1, 1])
         let step = verify(verifyIds)
         var row = step.logits[0..., -1, 0...]
