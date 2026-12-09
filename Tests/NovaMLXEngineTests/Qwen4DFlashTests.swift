@@ -587,3 +587,35 @@ struct Qwen4GDNStackedProjTests {
         print("GDN-STACK " + out)
     }
 }
+
+@Suite struct DFlashContextWindowTests {
+    @Test("Drafter keeps absolute RoPE positions across window trims",
+          .enabled(if: ProcessInfo.processInfo.environment["NOVA_Q4_DFLASH"] == "1"))
+    func positions() throws {
+        let dir = NovaMLXPaths.directory(forModelId: "exalandru/Qwen4-35B-A3B-Dflash2-MLX-4bit")
+        let config = try NovaMLXEngine.DFlashConfig.fromJSON(Data(contentsOf: dir.appendingPathComponent("config.json")))
+        let model = NovaMLXEngine.DFlashDraftModel(config)
+        model.loadSpeculativeWeightsIfPresent(at: dir)
+        let embed = Embedding(embeddingCount: config.vocabSize, dimensions: config.hiddenSize)
+        let head = Linear(config.hiddenSize, config.vocabSize, bias: false)
+        quantize(model: head, groupSize: 64, bits: 4)
+        model.bind(embed: embed, lmHead: { head($0) })
+        let taps = config.targetLayerIds.count * config.hiddenSize
+        // Same committed rows either in one 3000-row context (trimmed twice) or
+        // fed in a stream: the last block must propose the same tokens.
+        let rows = (MLXRandom.normal([1, 3000, taps]) * 0.5).asType(.bfloat16)
+        eval(embed, head, rows)
+        let a = model.makeCache(), b = model.makeCache()
+        model.appendContext(rows, cache: a)
+        for s in stride(from: 0, to: 3000, by: 500) {
+            model.appendContext(rows[0..., s ..< (s + 500), 0...], cache: b)
+        }
+        eval(a.compactMap(\.keys), b.compactMap(\.keys))
+        let one = rows[0..., (-1)..., 0...]
+        let pa = model.draftBlock(anchorId: 1000, targetHidden: one, cache: a, cap: 7, fullContext: true)
+        let pb = model.draftBlock(anchorId: 1000, targetHidden: one, cache: b, cap: 7, fullContext: true)
+        print("CTX-WINDOW offsetA=\(a[0].offset) offsetB=\(b[0].offset) keysA=\(a[0].keys!.dim(2)) keysB=\(b[0].keys!.dim(2)) same=\(pa.tokens == pb.tokens)")
+        #expect(a[0].offset == b[0].offset)
+        #expect(pa.tokens == pb.tokens)
+    }
+}

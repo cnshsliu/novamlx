@@ -30,7 +30,11 @@ public final class DFlashCtxCache {
     /// Append one context block. The setters stay on this type so other
     /// modules in the file can grow the cache without a public setter.
     /// `maxLength` keeps only the newest keys (sliding-window drafter layers).
-    func append(keys newKeys: MLXArray, values newValues: MLXArray, maxLength: Int? = nil) {
+    /// `offset` is the number of rows fed so far, stored or not: a dropped row
+    /// still occupies a position, so later keys keep their absolute RoPE offset
+    /// (oMLX's ring counts skipped positions).
+    func append(keys newKeys: MLXArray, values newValues: MLXArray, maxLength: Int? = nil, skipped: Int = 0) {
+        offset += skipped
         if let keys, let values {
             self.keys = concatenated([keys, newKeys], axis: 2)
             self.values = concatenated([values, newValues], axis: 2)
@@ -261,23 +265,26 @@ final class DFlashBlockAttention: Module {
         var xCtx = xCtx
         var rows = xCtx.dim(1)
         let batch = xCtx.dim(0)
+        // A single call longer than the window keeps only its newest rows;
+        // `append` then accounts their positions (and trims the running total).
+        var skipped = 0
         if isSliding, let window = slidingWindow {
             let keep = window - 1
             if keep < rows {
-                let skip = rows - keep
-                xCtx = xCtx[0..., skip..., 0...]
+                skipped = rows - keep
+                xCtx = xCtx[0..., skipped..., 0...]
                 rows = xCtx.dim(1)
-                cache.offset += skip
             }
         }
         var ctxKeys = kProj(xCtx)
         var ctxValues = vProj(xCtx)
         ctxKeys = kNorm(ctxKeys.reshaped(batch, rows, nKVHeads, -1)).transposed(0, 2, 1, 3)
         ctxValues = ctxValues.reshaped(batch, rows, nKVHeads, -1).transposed(0, 2, 1, 3)
-        ctxKeys = applyRotaryPosition(rope, to: ctxKeys, offset: .scalar(cache.offset))
+        // This call's keys start after every row fed before (skipped ones included).
+        ctxKeys = applyRotaryPosition(rope, to: ctxKeys, offset: .scalar(cache.offset + skipped))
         cache.append(
             keys: ctxKeys, values: ctxValues,
-            maxLength: isSliding ? slidingWindow.map { max($0 - 1, 1) } : nil)
+            maxLength: isSliding ? slidingWindow.map { max($0 - 1, 1) } : nil, skipped: skipped)
         cache.offset += rows
         return (cache.keys!, cache.values!)
     }
