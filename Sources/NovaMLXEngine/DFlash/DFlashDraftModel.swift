@@ -17,6 +17,16 @@ public final class DFlashCtxCache {
 
     public init() {}
 
+    /// Keys, values and offset, for restoring after a discarded predraft.
+    /// MLX arrays are immutable, so the references are the copy.
+    func snapshot() -> (MLXArray?, MLXArray?, Int) { (keys, values, offset) }
+
+    func restore(_ s: (MLXArray?, MLXArray?, Int)) {
+        keys = s.0
+        values = s.1
+        offset = s.2
+    }
+
     /// Append one context block. The setters stay on this type so other
     /// modules in the file can grow the cache without a public setter.
     /// `maxLength` keeps only the newest keys (sliding-window drafter layers).
@@ -111,10 +121,18 @@ final class DFlashWeightSelector: Module {
     func lattice(
         candidateIds: MLXArray, unaryLogits: MLXArray, hidden: MLXArray, anchorId: Int
     ) -> MLXArray {
+        lattice(candidateIds: candidateIds, unaryLogits: unaryLogits, hidden: hidden,
+                anchor: MLXArray([Int32(anchorId)]))
+    }
+
+    /// `anchor` is a `[1]` int32 token id (lazy for a predraft).
+    func lattice(
+        candidateIds: MLXArray, unaryLogits: MLXArray, hidden: MLXArray, anchor anchorId: MLXArray
+    ) -> MLXArray {
         let steps = candidateIds.dim(0)
         let k = candidateIds.dim(1)
         let projected = hiddenProjection(hidden)
-        let anchor = MLXArray(Array(repeating: Int32(anchorId), count: k), [1, k])
+        let anchor = MLX.broadcast(anchorId.reshaped(1, 1).asType(candidateIds.dtype), to: [1, k])
         let predIds = concatenated([anchor, candidateIds[0 ..< (steps - 1), 0...]], axis: 0)
         let pred = take(predecessorCodebook, predIds.reshaped(-1), axis: 0).reshaped(steps, k, rank)
             * projected.expandedDimensions(axis: 1)
@@ -435,6 +453,23 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
         return (ids, conf)
     }
 
+    /// Lazy block for a predraft (oMLX `predraft`): the graph is built and
+    /// queued, not evaluated, so the GPU drafts the next block right behind the
+    /// verify. `anchor` is a lazy `[1]` token id. The caller evaluates
+    /// `tokens` / `confidences` later, or discards them and restores `cache`.
+    func draftBlockLazy(
+        anchor: MLXArray, targetHidden: MLXArray, cache: [DFlashCtxCache], cap: Int,
+        marginScale: Float = 2
+    ) -> (tokens: MLXArray, confidences: MLXArray) {
+        var width = max(config.blockSize, 2)
+        if Self.trimCausalBlock, isCausalDrafter { width = min(width, max(cap, 1) + 1) }
+        let masks = MLXArray(Array(repeating: Int32(config.maskTokenId), count: width - 1))
+        let block = concatenated([anchor.reshaped(1).asType(.int32), masks]).reshaped(1, width)
+        return selectBlockLazy(
+            block: block, targetHidden: targetHidden, cache: cache, cap: max(cap, 1),
+            anchor: anchor.reshaped(1).asType(.int32), marginScale: marginScale)
+    }
+
     /// `NOVAMLX_DFLASH_TRIM_BLOCK=0` drafts the full trained block every round.
     nonisolated(unsafe) static var trimCausalBlock =
         ProcessInfo.processInfo.environment["NOVAMLX_DFLASH_TRIM_BLOCK"] != "0"
@@ -546,6 +581,34 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
         let unary = MLX.takeAlong(logits, candidateIds, axis: -1).asType(.float32)
         let scores = selector.lattice(
             candidateIds: candidateIds, unaryLogits: unary, hidden: hidden, anchorId: anchorId)
+        let walked = selector.walkGreedyDetail(
+            scores: scores, candidateIds: candidateIds, marginScale: marginScale)
+        return (tokens: walked.ids, confidences: walked.confidences)
+    }
+
+    /// `selectBlock` with a lazy anchor and no host reads (predraft).
+    private func selectBlockLazy(
+        block: MLXArray, targetHidden: MLXArray, cache: [DFlashCtxCache],
+        cap: Int, anchor: MLXArray, marginScale: Float
+    ) -> (tokens: MLXArray, confidences: MLXArray) {
+        let hiddenFull = forwardHidden(block, targetHidden: targetHidden, cache: cache)
+        let takeCount = min(cap, max(hiddenFull.dim(1), 1))
+        let hidden = hiddenFull[0, 0 ..< takeCount, 0...]
+        guard let selector = blockSelector, let lmHead else {
+            let logits = lmHead?(hidden) ?? hidden
+            return marginArgmax(logits, scale: marginScale)
+        }
+        var logits = lmHead(hidden)
+        if logits.ndim == 3 { logits = logits[0] }
+        let vocab = min(max(config.vocabSize, 1), logits.dim(-1))
+        if logits.dim(-1) > vocab { logits = logits[0..., 0 ..< vocab] }
+        let k = min(selector.topK, vocab)
+        let kth = logits.dim(-1) - k
+        let candidateIds = Self.topKIndices(logits, k: k)
+            ?? MLX.argPartition(logits, kth: kth, axis: -1)[0..., kth...].asType(.int32)
+        let unary = MLX.takeAlong(logits, candidateIds, axis: -1).asType(.float32)
+        let scores = selector.lattice(
+            candidateIds: candidateIds, unaryLogits: unary, hidden: hidden, anchor: anchor)
         let walked = selector.walkGreedyDetail(
             scores: scores, candidateIds: candidateIds, marginScale: marginScale)
         return (tokens: walked.ids, confidences: walked.confidences)

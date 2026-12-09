@@ -454,6 +454,23 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
     /// as oMLX feeds it. Enabled for the trim-rollback (Qwen4) hooks.
     private var fullContext: Bool { hooks?.trimRollback == true }
 
+    /// The next block, queued behind the verify on the assumption that every
+    /// draft is accepted (`rows` verify rows entered the drafter context).
+    struct Predraft {
+        let tokens: MLXArray
+        let confidences: MLXArray
+        let cache: [(MLXArray?, MLXArray?, Int)]
+        let rows: Int
+    }
+    private var pendingPredraft: Predraft?
+    /// Set by `finishRound` when the round accepted every draft.
+    private var predraftUsable = false
+    /// `NOVAMLX_DFLASH_PREDRAFT=1` queues the next block behind the verify.
+    /// Off by default: the GPU runs it after the verify anyway (serial queue),
+    /// and rejected rounds waste it. Measured 209 -> 199 tok/s with it on.
+    nonisolated(unsafe) static var predraftEnabled =
+        ProcessInfo.processInfo.environment["NOVAMLX_DFLASH_PREDRAFT"] == "1"
+
     /// State of every recurrent slot. MLX arrays are immutable, so holding the
     /// references is the copy (same as `Qwen4MtpTokenIterator`).
     /// `NOVAMLX_DFLASH_REPLAY_ROLLBACK=1` (or tests) forces restore-and-replay
@@ -657,7 +674,24 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         let anchor = MLXArray([Int32(pending)]).reshaped(1, 1)
         let fullIDs: [Int]
         let confidences: [Float]
-        if drafter.hasBlockWeights {
+        if let p = pendingPredraft, predraftUsable {
+            // Last round accepted in full: the block is already drafted.
+            pendingPredraft = nil
+            predraftUsable = false
+            let ids = p.tokens.asArray(Int32.self).map(Int.init)
+            var conf = p.confidences.asArray(Float.self)
+            let n = Swift.min(ids.count, draftBudget)
+            if conf.count < ids.count { conf += [Float](repeating: 0, count: ids.count - conf.count) }
+            fullIDs = Array(ids.prefix(n))
+            confidences = Array(conf.prefix(n))
+        } else if drafter.hasBlockWeights {
+            if let p = pendingPredraft {
+                // Not all drafts accepted: drop the queued block and rewind
+                // the drafter context it appended.
+                for (slot, s) in zip(draftCache, p.cache) { slot.restore(s) }
+                pendingPredraft = nil
+            }
+            predraftUsable = false
             if draftCache.isEmpty { draftCache = drafter.makeCache() }
             let proposal = drafter.draftBlock(
                 anchorId: pending, targetHidden: lastHidden, cache: draftCache,
@@ -709,12 +743,33 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         let batchedArgmax = processor == nil
             || FlintChatDecode.processorAllowsPacket(processor)
         let rowArgmax = batchedArgmax ? argMax(verified.logits[0], axis: -1) : nil
+        // Predraft (oMLX): queue the next block now, assuming every draft is
+        // accepted, so the GPU drafts right behind the verify. Kept only when
+        // the round accepts in full; otherwise the drafter cache is restored.
+        var predraft: Predraft?
+        if let rowArgmax, Self.predraftEnabled, fullContext, drafter.hasBlockWeights,
+           !draftCache.isEmpty, verified.fused.ndim >= 2
+        {
+            let saved = draftCache.map { $0.snapshot() }
+            let nextBudget = Swift.min(capPolicy.maxCap, (maxTokens.map { $0 - tokenCount } ?? 64) - drafted.count - 2)
+            if nextBudget > 0 {
+                let lazy = drafter.draftBlockLazy(
+                    anchor: rowArgmax[(-1)...], targetHidden: verified.fused, cache: draftCache,
+                    cap: nextBudget, marginScale: verifyConfig.marginScale)
+                predraft = Predraft(tokens: lazy.tokens, confidences: lazy.confidences,
+                                    cache: saved, rows: drafted.count + 1)
+            } else {
+                for (slot, s) in zip(draftCache, saved) { slot.restore(s) }
+            }
+        }
         if let rowArgmax {
             eval(rowArgmax, verified.fused)
+            if let p = predraft { asyncEval(p.tokens, p.confidences) }
         } else {
             eval(verified.logits, verified.fused)
         }
         let verifyMs = Date().timeIntervalSince(tVerify) * 1000
+        pendingPredraft = predraft
         finishRound(
             drafted: drafted, step: verified, draftMs: draftMs, verifyMs: verifyMs,
             draftLen: fullIDs.count, rawConfidences: confidences,
@@ -767,6 +822,13 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
                     cache: mainCache, nRejected: decision.nRejected, specWidth: decision.specWidth)
             }
             rememberBonus(from: step, accepted: result.accepted)
+            if decision.nRejected == 0, let p = pendingPredraft, p.rows == drafted.count + 1,
+               result.committed.count == drafted.count + 1
+            {
+                // Full accept: the queued block was drafted from exactly the
+                // context and anchor (the bonus) this round committed.
+                predraftUsable = true
+            }
         } else if hooks != nil {
             restoreMainCache()
         } else if let target {
