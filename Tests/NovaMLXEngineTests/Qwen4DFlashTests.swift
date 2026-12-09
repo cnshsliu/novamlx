@@ -192,7 +192,7 @@ struct Qwen4VerifyProfileTests {
                     for c in cache where !(c is ArraysCache) { _ = c.trim(rows) }
                 }
                 for _ in 0 ..< 3 { once() }
-                let n = 20
+                let n = Int(ProcessInfo.processInfo.environment["NOVA_Q4_VERIFY_N"] ?? "") ?? 20
                 let t0 = Date()
                 for _ in 0 ..< n { once() }
                 let ms = Date().timeIntervalSince(t0) / Double(n) * 1000
