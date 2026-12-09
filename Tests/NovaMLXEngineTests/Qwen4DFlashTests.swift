@@ -93,6 +93,20 @@ struct Qwen4DFlashEndToEndTests {
             var plain = try TokenIterator(input: input, model: model, parameters: params)
             var reference = [Int]()
             while reference.count < steps, let t = plain.next() { reference.append(t) }
+            if ProcessInfo.processInfo.environment["NOVA_Q4_DRAFT_STAGES"] == "1",
+               let hooks = DFlashHooks.make(model: model),
+               let drafter = dflashDrafterReady(model, draftModelId: draftId)
+            {
+                drafter.bind(embed: hooks.embedding, lmHead: hooks.lmHead)
+                let cache = drafter.makeCache()
+                let taps = drafter.config.targetLayerIds.count * drafter.config.hiddenSize
+                let ctx = MLXRandom.normal([1, 300, taps]).asType(.bfloat16)
+                drafter.appendContext(ctx, cache: cache)
+                eval(cache.compactMap(\.keys))
+                let one = MLXRandom.normal([1, 1, taps]).asType(.bfloat16)
+                print("Q4-DRAFT-STAGES " + drafter.profileStages(targetHidden: one, cache: cache, cap: 7))
+                return ["stages printed"]
+            }
             var lines = ["plain n=\(reference.count)"]
             for replay in [false, true] {
                 DFlashTokenIterator.forceReplayRollback = replay
@@ -374,6 +388,7 @@ struct Qwen4DraftProfileTests {
             eval(p)
         }
         out.append(String(format: "build ms=%.2f", build / Double(n) * 1000))
+        out.append(model.profileStages(targetHidden: empty, cache: cache, cap: 7))
         print("Q4-DRAFT " + out.joined(separator: " "))
     }
 }
@@ -489,5 +504,47 @@ struct Qwen4PrefillBlockTests {
         for _ in 0 ..< n { _ = x.dtype }
         let dtypeUs = Date().timeIntervalSince(t0) / Double(n) * 1e6
         print(String(format: "OP-US reshape=%.2f add=%.2f dim=%.3f shape=%.3f dtype=%.3f", reshapeUs, addUs, dimUs, shapeUs, dtypeUs))
+    }
+}
+
+@Suite struct DFlashConvKernelTests {
+    @Test("Fused DFlash2 conv equals the composed convolution")
+    func matches() {
+        MLXRandom.seed(5)
+        let conv = DFlashLayerConv(hiddenSize: 2048, taps: 2, groupSize: 16)
+        conv.baseKernel = (MLXRandom.normal([2, 2, 2048]) * 0.3 + 0.5).asType(.bfloat16)
+        // Real checkpoints are bf16 (or quantized with bf16 scales); keep the
+        // projection output bf16 like they do.
+        conv.update(parameters: conv.parameters().mapValues { $0.asType(.bfloat16) })
+        let x = MLXRandom.normal([1, 7, 2048]).asType(.bfloat16)
+        let y = MLXRandom.normal([1, 7, 2048]).asType(.bfloat16)
+        DFlashLayerConv.useKernel = false
+        let (a0, da) = conv.prepare(x)
+        let a1 = conv.finish(y, da)
+        DFlashLayerConv.useKernel = true
+        let (b0, db) = conv.prepare(x)
+        let b1 = conv.finish(y, db)
+        eval(a0, a1, b0, b1)
+        let d0 = abs(a0.asType(.float32) - b0.asType(.float32)).max().item(Float.self)
+        let d1 = abs(a1.asType(.float32) - b1.asType(.float32)).max().item(Float.self)
+        print("CONV-DIFF prepare=\(d0) finish=\(d1)")
+        // mlx-vlm reference arithmetic (bf16 rounding per op), prepare side.
+        let groups = 2048 / 16
+        let blocks = x.reshaped(1, 7, groups, 16)
+        let dyn = da.ndim == 5 ? da : da
+        _ = dyn
+        let coeff = conv.kernelProjection(x).reshaped(1, 7, 2, 2, groups)
+        var outRef = MLXArray.zeros(like: blocks)
+        for o in 0 ..< 2 {
+            let values = o == 0 ? blocks : concatenated([MLXArray.zeros(like: blocks[0..., ..<o]), blocks[0..., ..<(7 - o)]], axis: 1)
+            let kern = conv.baseKernel[0, o].reshaped(1, 1, groups, 16).asType(x.dtype)
+            outRef = outRef + (kern + coeff[0..., 0..., 0, o].expandedDimensions(axis: -1)) * values
+        }
+        let r = outRef.reshaped(1, 7, 2048)
+        eval(r)
+        let dr = abs(r.asType(.float32) - b0.asType(.float32)).max().item(Float.self)
+        let dc = abs(r.asType(.float32) - a0.asType(.float32)).max().item(Float.self)
+        print("CONV-DIFF ref-vs-kernel=\(dr) ref-vs-composed=\(dc)")
+        #expect(dr == 0)
     }
 }

@@ -71,13 +71,55 @@ final class DFlashLayerConv: Module {
 
     func prepare(_ x: MLXArray) -> (MLXArray, MLXArray) {
         let coeff = kernelProjection(x).reshaped(x.dim(0), x.dim(1), 2, taps, numGroups)
+        if Self.useKernel, x.ndim == 3, x.dtype == .bfloat16 || x.dtype == .float16 {
+            return (fusedConvolve(x, dynamic: coeff, set: 0), coeff)
+        }
         let inDelta = coeff[0..., 0..., 0, 0..., 0...]
         let outDelta = coeff[0..., 0..., 1, 0..., 0...]
         return (convolve(x, delta: inDelta, side: 0), outDelta)
     }
 
     func finish(_ y: MLXArray, _ delta: MLXArray) -> MLXArray {
-        convolve(y, delta: delta, side: 1)
+        if delta.ndim == 5 {
+            return fusedConvolve(y, dynamic: delta, set: 1)
+        }
+        return convolve(y, delta: delta, side: 1)
+    }
+
+    /// `NOVAMLX_DFLASH_CONV_KERNEL=0` keeps the composed convolution.
+    nonisolated(unsafe) static var useKernel =
+        ProcessInfo.processInfo.environment["NOVAMLX_DFLASH_CONV_KERNEL"] != "0"
+
+    /// oMLX `kernels._CONV_SOURCE` (Apache-2.0): one thread per output element
+    /// with the composed version's bf16 rounding of each op. `dynamic` is
+    /// `[B, L, 2, taps, groups]`; `set` picks the input (0) or output (1) side.
+    private static let convKernel = MLXFast.metalKernel(
+        name: "nova_dflash2_conv", inputNames: ["x", "dyn", "base"], outputNames: ["out"],
+        source: #"""
+    uint e = thread_position_in_grid.x;
+    uint c = e % H;
+    uint t = (e / H) % L;
+    uint bl = e / H;
+    uint g = c / GS;
+    T acc = T(0);
+    for (int o = 0; o < KS; ++o) {
+        T xv = int(t) >= o ? x[e - uint(o) * H] : T(0);
+        T k = static_cast<T>(
+            float(base[(SET * KS + o) * H + c]) + float(dyn[((bl * 2 + SET) * KS + o) * G + g]));
+        T prod = static_cast<T>(float(k) * float(xv));
+        acc = static_cast<T>(float(acc) + float(prod));
+    }
+    out[e] = acc;
+"""#)
+
+    private func fusedConvolve(_ x: MLXArray, dynamic: MLXArray, set: Int) -> MLXArray {
+        let width = x.dim(2)
+        return Self.convKernel(
+            [x, dynamic.asType(x.dtype), baseKernel.asType(x.dtype)],
+            template: [("T", x.dtype), ("H", width), ("L", x.dim(1)), ("GS", groupSize),
+                       ("G", width / groupSize), ("KS", taps), ("SET", set)],
+            grid: (x.size, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [x.shape], outputDTypes: [x.dtype])[0]
     }
 
     private func convolve(_ x: MLXArray, delta: MLXArray, side: Int) -> MLXArray {
@@ -440,9 +482,11 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
         } else {
             ctx = targetHidden
         }
+        let tBuild = Date()
         let proposal = selectBlock(
             block: block, targetHidden: ctx, cache: cache, cap: max(cap, 1),
             anchorId: anchorId, marginScale: marginScale)
+        lastBuildMs = Date().timeIntervalSince(tBuild) * 1000
         eval(proposal.tokens, proposal.confidences)
         let ids = Array(proposal.tokens.asArray(Int.self).prefix(max(cap, 1)))
         var conf = proposal.confidences.asArray(Float.self)
@@ -468,6 +512,13 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
         return selectBlockLazy(
             block: block, targetHidden: targetHidden, cache: cache, cap: max(cap, 1),
             anchor: anchor.reshaped(1).asType(.int32), marginScale: marginScale)
+    }
+
+    /// Host time to build the last `draftBlock` graph (profiling).
+    nonisolated(unsafe) static var _buildMs = 0.0
+    var lastBuildMs: Double {
+        get { Self._buildMs }
+        set { Self._buildMs = newValue }
     }
 
     /// `NOVAMLX_DFLASH_TRIM_BLOCK=0` drafts the full trained block every round.
@@ -750,5 +801,44 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
             return value
         }
         return nil
+    }
+}
+
+extension DFlashDraftModel {
+    /// Tests: GPU time of the drafter stages on a warm cache (forward through the
+    /// layers, lm_head + top-k, lattice + walk), each evaluated on its own.
+    func profileStages(targetHidden: MLXArray, cache: [DFlashCtxCache], cap: Int, iterations: Int = 40) -> String {
+        guard let lmHead, let selector = blockSelector else { return "no head" }
+        let width = min(max(config.blockSize, 2), cap + 1)
+        let block = MLXArray([Int32(1000)] + Array(repeating: Int32(config.maskTokenId), count: width - 1), [1, width])
+        func time(_ f: () -> [MLXArray]) -> Double {
+            for _ in 0 ..< 3 { eval(f()) }
+            let t0 = Date()
+            for _ in 0 ..< iterations { eval(f()) }
+            return Date().timeIntervalSince(t0) / Double(iterations) * 1000
+        }
+        let saved = cache.map { $0.snapshot() }
+        let fwd = time {
+            for (c, s) in zip(cache, saved) { c.restore(s) }
+            return [forwardHidden(block, targetHidden: targetHidden, cache: cache)]
+        }
+        for (c, s) in zip(cache, saved) { c.restore(s) }
+        let h = forwardHidden(block, targetHidden: targetHidden, cache: cache)[0, 0 ..< cap, 0...]
+        eval(h)
+        let head = time {
+            let logits = lmHead(h)
+            return [Self.topKIndices(logits, k: selector.topK) ?? logits]
+        }
+        let logits = lmHead(h)
+        let cand = Self.topKIndices(logits, k: selector.topK)!
+        let unary = MLX.takeAlong(logits, cand, axis: -1).asType(.float32)
+        eval(cand, unary)
+        let walk = time {
+            let scores = selector.lattice(candidateIds: cand, unaryLogits: unary, hidden: h, anchorId: 1000)
+            let w = selector.walkGreedyDetail(scores: scores, candidateIds: cand, marginScale: 2)
+            return [w.ids, w.confidences]
+        }
+        for (c, s) in zip(cache, saved) { c.restore(s) }
+        return String(format: "forward=%.2f head+topk=%.2f lattice+walk=%.2f ms", fwd, head, walk)
     }
 }

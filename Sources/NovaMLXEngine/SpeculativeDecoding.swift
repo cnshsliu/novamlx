@@ -53,6 +53,7 @@ public struct DFlashRoundStats: Sendable {
 
     public var trace: String {
         "draft=\(draftLen) verified=\(proposed) accepted=\(accepted) cap=\(cap) "
+            + "draftBuildMs=\(Self.ms(DFlashDraftModel._buildMs)) "
             + "draftMs=\(Self.ms(draftMs)) verifyMs=\(Self.ms(verifyMs)) "
             + "acceptMs=\(Self.ms(acceptMs)) rollbackMs=\(Self.ms(rollbackMs)) roundMs=\(Self.ms(roundMs)) gapMs=\(Self.ms(gapMs))"
     }
