@@ -48,6 +48,11 @@ public final class WorkerSupervisor: @unchecked Sendable {
     private let workerBinaryPath: String
 
     public private(set) var isRunning = false
+    /// One codec per supervisor: a fresh JSONEncoder per frame costs more than
+    /// encoding the frame (measured on the Qwen4 DFlash path).
+    private static let encoder = JSONEncoder()
+    private static let decoder = JSONDecoder()
+
     /// Set before the stdout/stderr handles are closed so an intentional
     /// stop is not reported as a worker crash.
     private var readersStopped = false
@@ -308,7 +313,7 @@ public final class WorkerSupervisor: @unchecked Sendable {
         guard let pipe = stdinPipe else {
             throw NovaMLXError.inferenceFailed("Worker not running")
         }
-        var data = try JSONEncoder().encode(msg)
+        var data = try Self.encoder.encode(msg)
         data.append(0x0A) // newline
         pipe.fileHandleForWriting.write(data)
     }
@@ -462,7 +467,7 @@ public final class WorkerSupervisor: @unchecked Sendable {
             let payload = Data(buffer[payloadStart..<payloadEnd])
             buffer.removeSubrange(..<payloadEnd)
             do {
-                let msg = try JSONDecoder().decode(WorkerMessage.self, from: payload)
+                let msg = try Self.decoder.decode(WorkerMessage.self, from: payload)
                 if msg.type == WorkerMessageType.result || msg.type == WorkerMessageType.error {
                     NovaMLXLog.info("[Sup] stdout \(msg.type) id=\(msg.requestId ?? "-") chars=\(msg.result?.text.utf8.count ?? 0)")
                 }

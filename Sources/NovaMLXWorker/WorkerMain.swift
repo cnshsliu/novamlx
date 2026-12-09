@@ -8,6 +8,9 @@ import NovaMLXEngine
 
 @main
 struct NovaMLXWorker {
+    /// Shared decoders/encoders: one per process, not one per frame.
+    static let decoder = JSONDecoder()
+
     static func main() async {
         // The worker is a GUI-less child process. Without an activity
         // assertion macOS may apply App Nap / background QoS to it, which
@@ -108,7 +111,7 @@ struct NovaMLXWorker {
                 guard !line.isEmpty else { continue }
 
                 guard let data = line.data(using: .utf8),
-                      let msg = try? JSONDecoder().decode(WorkerMessage.self, from: data) else {
+                      let msg = try? Self.decoder.decode(WorkerMessage.self, from: data) else {
                     writer.write(WorkerMessage(type: WorkerMessageType.error, errorMessage: "Invalid JSON"))
                     continue
                 }
@@ -430,6 +433,9 @@ struct NovaMLXWorker {
 
 final class LineWriter: @unchecked Sendable {
     private let lock = NSLock()
+    /// One encoder for the process: allocating a JSONEncoder per frame costs
+    /// more than encoding the frame (measured on the Qwen4 DFlash path).
+    private static let encoder = JSONEncoder()
 
     /// Length-prefixed frame: 10 decimal digits, a newline, then that many
     /// JSON bytes. A raw `0x0A` inside the JSON cannot split the message, and
@@ -438,7 +444,7 @@ final class LineWriter: @unchecked Sendable {
     func write(_ message: WorkerMessage) -> Bool {
         let payload: Data
         do {
-            payload = try JSONEncoder().encode(message)
+            payload = try Self.encoder.encode(message)
         } catch {
             NovaMLXLog.error("[Worker] failed to encode \(message.type): \(error)")
             guard message.type != WorkerMessageType.error else { return false }
