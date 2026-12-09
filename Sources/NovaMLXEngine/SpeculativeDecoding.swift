@@ -144,7 +144,11 @@ public struct DFlashConfig: Sendable {
             vocabSize: jsonInt(value("vocab_size")) ?? 0,
             numHiddenLayers: jsonInt(value("num_hidden_layers")) ?? 1,
             numKeyValueHeads: jsonInt(value("num_key_value_heads")) ?? 1,
-            blockSize: jsonInt(value("block_size")) ?? 8,
+            // A causal drafter's later rows cannot change earlier proposals, so a
+            // block wider than the trained one is safe (the target rejects what
+            // it disagrees with). `NOVAMLX_DFLASH_BLOCK` widens it.
+            blockSize: Int(ProcessInfo.processInfo.environment["NOVAMLX_DFLASH_BLOCK"] ?? "")
+                ?? jsonInt(value("block_size")) ?? 8,
             convKernelSize: jsonInt(value("conv_kernel_size")) ?? 0,
             maskTokenId: jsonInt(value("mask_token_id")) ?? 0,
             selectorRank: rank,
