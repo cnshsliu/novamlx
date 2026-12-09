@@ -158,8 +158,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         self.settingsManager = ModelSettingsManager(baseDirectory: baseDir)
 
-        // Enable worker subprocess for crash isolation
-        self.workerMode = true
+        // Worker subprocess for crash isolation. `NOVAMLX_WORKER=0` runs the
+        // engine in the app process instead: no per-token relay through a pipe,
+        // at the cost of a model crash taking the app down with it.
+        self.workerMode = ProcessInfo.processInfo.environment["NOVAMLX_WORKER"] != "0"
 
         // Coordinator nodes start on the Cluster page so the Thunderbolt subnet
         // enforcement in scanNetwork() runs immediately on launch.
