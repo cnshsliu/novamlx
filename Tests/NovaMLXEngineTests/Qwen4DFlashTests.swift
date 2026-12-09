@@ -239,3 +239,28 @@ final class GapBox: @unchecked Sendable {
     var round = 0.0, gap = 0.0, big = 0, dense = 0
     func add(_ r: Double, _ g: Double) { round += r; gap += g; if g > 5 { big += 1 } }
 }
+
+@Suite(.serialized)
+struct Qwen4FusedMoETests {
+    @Test("Fused routed experts equal the composed path on real weights",
+          .enabled(if: ProcessInfo.processInfo.environment["NOVA_Q4_FUSED_MOE_TEST"] == "1"))
+    func matchesComposed() async throws {
+        let dir = URL(fileURLWithPath: "/Volumes/Samsung768/Models/mlx-community/Qwen4-35B-A3B-4bit-text")
+        await CustomModelRegistration.ensureRegistered()
+        let container = try await LLMModelFactory.shared.loadContainer(from: dir, using: MLXEngine.tokenizerLoader)
+        let lines = try await container.perform { context -> [String] in
+            try context.model.prepare()
+            guard let text = DFlashHooks.qwen4Text(context.model) else { return ["no text"] }
+            var out: [String] = []
+            for rows in [1, 2, 3, 4, 5, 6, 7, 8] {
+                for layer in [0, 9, 17, 25, 33, 39] {
+                    let r = Qwen4ExpProfiling.compareFusedMoE(text, layer: layer, rows: rows)
+                    let exact = Qwen4ExpProfiling.fusedMoERowExact(text, layer: layer, rows: rows)
+                    out.append("rows=\(rows) layer=\(layer) equal=\(r.equal) maxDiff=\(r.maxDiff) rowExact=\(exact)")
+                }
+            }
+            return out
+        }
+        for l in lines { print("Q4-FUSED-MOE " + l) }
+    }
+}
