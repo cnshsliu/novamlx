@@ -570,3 +570,20 @@ struct Qwen4PrefillBlockTests {
         #expect(d.propose(limit: 7).isEmpty)
     }
 }
+
+@Suite(.serialized)
+struct Qwen4GDNStackedProjTests {
+    @Test("Stacked qkv/z/b/a projection matches the four separate ones",
+          .enabled(if: ProcessInfo.processInfo.environment["NOVA_Q4_GDN_STACK_TEST"] == "1"))
+    func matches() async throws {
+        let dir = URL(fileURLWithPath: "/Volumes/Samsung768/Models/mlx-community/Qwen4-35B-A3B-4bit-text")
+        await CustomModelRegistration.ensureRegistered()
+        let container = try await LLMModelFactory.shared.loadContainer(from: dir, using: MLXEngine.tokenizerLoader)
+        let out = try await container.perform { context -> String in
+            try context.model.prepare()
+            guard let text = DFlashHooks.qwen4Text(context.model) else { return "no text" }
+            return Qwen4ExpProfiling.compareStackedGDN(text)
+        }
+        print("GDN-STACK " + out)
+    }
+}
