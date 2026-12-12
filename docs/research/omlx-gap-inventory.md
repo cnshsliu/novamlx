@@ -24,8 +24,8 @@ oMLX 目录：`patches/mlx_vlm_qwen4_exp_compat/`（17,135 行，22 个含 Metal
 | `qwen35_gdn_prework.py`（`_QWEN4_VERIFY_STEP_SOURCE`） | 2,395 行 | GatedDeltaNet 一步折成一个内核（conv/SiLU/qk L2/衰减/状态更新） | **已移植** `Qwen4GDNStepFused.swift` | |
 | `qwen35_gdn_verify_fused.py` | 838 行 | 验证块的另一套 GDN 内核：不存逐步状态，缓存 k/v/a/b 行后惰性重放 | **部分**：Swift 回滚时重算保留前缀（`Qwen4Exp.swift` 的 `dflashRollback`） | 设计不同，不是简单没移 |
 | `attn_fused.py` | 726 行 | 注意力：q/k norm + MRoPE 一次，SDPA + 门控两次 | **移过又删**：内核单独移植后实测 1 行验证 8.2 ms 对基线 8.1–8.7 ms，无提升，已回退。**按「全部移植」的要求需要重新接回**，且必须配上 `row_exact_qmv` 的堆叠投影才可能有效 | oMLX 仅在 GPU 类 "d" 启用；本机 M4 Max 是 "s" |
-| `row_exact_qmv.py` / `row_exact_gemv.py` | 918 / 121 | 多个量化线性一次 tiled 启动，保证每行与单行解码逐位一致 | **已移植** `MLXLMCommon/RowExactQMV.swift` + `RowExactQMVKernels.swift`（`756210c`，`RowExactQMVTests`）；`row_exact_gemv.py`（普通 Linear 版）**没有** | 尚未接进模型，接法见下一条 |
-| `qsa_fast.py` | 2,253 行 | 稀疏 QSA：按块选中的 gather 注意力、decode 块选择掩码、池化索引键 | **部分**：decode 行的 gather 已移植（`Qwen4Exp.swift`，提交 `mlx-swift-lm` 的 “gathered QSA decode rows”）；多行验证版 `contiguous_causal_gathered_qsa`、`masked_decode_sdpa(_rows)`、池化索引键缓存 **没有** | 长上下文唯一随长度变差的路径，优先级最高 |
+| `row_exact_qmv.py` / `row_exact_gemv.py` | 918 / 121 | 多个量化线性一次 tiled 启动，保证每行与单行解码逐位一致 | **已移植** `MLXLMCommon/RowExactQMV.swift` + `RowExactQMVKernels.swift`（`756210c`，`RowExactQMVTests`）；`row_exact_gemv.py`（普通 Linear 版）也已移植（`RowExactGemv{,Kernels}.swift`，`c911fde` 一并带入） | 两者都只被 `attn_fused` 调用，而它默认关 |
+| `qsa_fast.py` | 2,253 行 | 稀疏 QSA：按块选中的 gather 注意力、decode 块选择掩码、池化索引键 | **部分**：单行 decode gather 已移植并默认开（`bdef8b1`）；多行 `contiguous_causal_gathered_qsa` 的可移植分支也已移植（`ac2aaf3` + 门控 `a9f2f7d`）但**默认关**；`masked_decode_sdpa(_rows)`、`pool_completed_index_keys` 侧车 **没有** | 关闭的原因见 F 节：补齐 oMLX 两条前置条件后，ctx 3000 上 1/2 行 11.2/13.9 ms 对 13.0/15.2 ms，4/6 行反而 38.6/36.2 对 14.4/18.3 ms |
 | `qsa_batch_rows.py` / `qsa_nax.py` | 未计 | 批量行的 QSA / NAX 版 | **没有** / M5 专用 | |
 | `qwen35_verify_qmm.py` | 1,700 行 | 验证形状（M = 1 + 草稿深度）的量化矩阵乘，普通 qmm 在这种行数上每行代价高 | **没有** | 中等价值，正文未读 |
 | `qwen35_verify_sdpa_split.py` | 1,047 行 | 验证 SDPA 拆分 | **没有** | 未核实 |
@@ -78,7 +78,7 @@ oMLX 有专门补丁、本仓库有或可能有对应模型的族。规模取自
 
 ## D. 执行顺序（按「移植就对了」排的队，不再拿实测当门槛）
 
-1. `qsa_fast`：gather 稀疏注意力 —— **单行 decode 已完成**（`bdef8b1`），剩多行验证版与池化索引键缓存— **decode 行已完成**，剩多行验证版与池化索引键缓存
+1. `qsa_fast`：gather 稀疏注意力 —— **单行与多行都已移植**（`bdef8b1`、`ac2aaf3`），多行默认关（F 节的测量）；剩 `masked_decode_sdpa(_rows)` 与池化索引键侧车
 2. `row_exact_qmv` / `row_exact_gemv`：堆叠投影，一次 tiled 启动 —— **`row_exact_qmv` 已完成**（`756210c`），剩 `row_exact_gemv`（普通 Linear）与接线
 3. `attn_fused`：重新接回（依赖第 2 项才有意义）
 4. `qwen35_verify_qmm` —— **sg8 / split-K / msg 已移植**（`3c64e00`、`6c3fd79`、`9ed221d`，默认关），剩 `mma`、`vk_group_sg8`、armed 验证器；`qwen35_moe_weighted_sum` 经查是 prefill + M5 专用，不移植
