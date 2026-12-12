@@ -158,7 +158,8 @@ struct Qwen4VerifyProfileTests {
             guard let hooks = DFlashHooks.make(model: context.model) else { return ["no hooks"] }
             let cache = try context.model.newCache(parameters: nil)
             let taps = [19, 23, 27, 31, 35]
-            let prompt = MLXArray((0 ..< 900).map { Int32(1000 + $0) }).reshaped(1, -1)
+            let ctx = Int(ProcessInfo.processInfo.environment["NOVA_Q4_CTX"] ?? "") ?? 900
+            let prompt = MLXArray((0 ..< ctx).map { Int32(1000 + $0) }).reshaped(1, -1)
             let p = hooks.verify(prompt, cache, taps)
             eval(p.logits, p.fused)
             var out: [String] = []
