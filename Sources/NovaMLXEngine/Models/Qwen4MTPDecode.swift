@@ -88,6 +88,9 @@ public struct Qwen4MtpTokenIterator: TokenIteratorProtocol {
     private var headCache: [KVCache]
     private var processor: LogitProcessor?
     private let depth: Int
+    /// oMLX's adaptive depth controller (`MTPDepthController`), or nil when
+    /// `NOVAMLX_QWEN4_MTP_ADAPTIVE=0` keeps the fixed `depth`.
+    private var depthController: MTPDepthController?
 
     private var pending: [Int] = []
     private var pendingIndex = 0
@@ -112,6 +115,19 @@ public struct Qwen4MtpTokenIterator: TokenIteratorProtocol {
             roundCount: rounds, draftTokenCount: drafted, acceptedDraftTokenCount: accepted,
             targetModelCallCount: targetCalls, draftModelCallCount: draftCalls,
             targetVerifiedTokenCount: drafted + rounds, emittedTokenCount: tokenCount)
+    }
+
+    /// `NOVAMLX_QWEN4_MTP_ADAPTIVE=1` lets the oMLX depth controller choose the
+    /// drafts per round instead of the fixed `NOVAMLX_QWEN4_MTP_DEPTH`. Default
+    /// off until measured end to end on this model (`Qwen4MtpDecodeTests`).
+    public static var adaptiveDepth: Bool {
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_MTP_ADAPTIVE"] == "1"
+    }
+
+    /// Ceiling for the controller; oMLX's `mtp_adaptive_max_depth`.
+    public static var adaptiveMaxDepth: Int {
+        let env = ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_MTP_ADAPTIVE_MAX"]
+        return Swift.min(Swift.max(Int(env ?? "") ?? 3, 1), 7)
     }
 
     /// Drafts per round (`NOVAMLX_QWEN4_MTP_DEPTH`, default 2). mlx-vlm chains the
@@ -139,6 +155,8 @@ public struct Qwen4MtpTokenIterator: TokenIteratorProtocol {
         self.headCache = model.mtpNewCache(parameters: parameters)
         self.processor = processor
         self.depth = depth
+        self.depthController = Self.adaptiveDepth
+            ? MTPDepthController(maxDepth: Swift.max(depth, Self.adaptiveMaxDepth)) : nil
         self.maxTokens = maxTokens
 
         let t0 = Date()
@@ -199,13 +217,21 @@ public struct Qwen4MtpTokenIterator: TokenIteratorProtocol {
     private mutating func speculateRound() {
         if let maxTokens, tokenCount >= maxTokens { return }
         rounds += 1
+        let roundStart = Date()
+        // oMLX's controller: depth 0 means "this round is a plain one-token step",
+        // which is how a model whose L=1 -> L=2 verify jump dominates ends up
+        // parking on standard decoding instead of speculating at a loss.
+        // oMLX's controller: depth 0 means "this round is a plain one-token step".
+        // Drafting nothing gives exactly that - the verify forward runs on the
+        // single kept row and the bonus token is the step's own output.
+        let effectiveDepth = depthController?.current ?? depth
 
         // 1. Drafts: the seed, then chained on the head's own hidden. Each chained
         //    pair (head hidden, draft) is appended to the head cache.
-        var drafts = [seedToken]
+        var drafts: [Int] = effectiveDepth > 0 ? [seedToken] : []
         var h = seedHidden
         var chained = 0
-        while drafts.count < depth {
+        while drafts.count < effectiveDepth {
             let out = model.mtpForward(
                 tokenEmbed: model.mtpEmbed(MLXArray([Int32(drafts.last!)]).reshaped(1, 1)),
                 hidden: h, cache: headCache)
@@ -283,6 +309,10 @@ public struct Qwen4MtpTokenIterator: TokenIteratorProtocol {
         seedToken = Int(seed.item(Int32.self))
         seedHidden = seedRow
         lastToken = bonus
+        depthController?.observe(
+            used: drafts.count, accepted: acceptedCount,
+            cycleMs: Date().timeIntervalSince(roundStart) * 1000)
+        if depthController?.shouldExit == true { depthController = nil }
         Self.trace?(acceptedCount, drafts.count, replayed)
     }
 
