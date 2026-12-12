@@ -79,7 +79,7 @@ oMLX 有专门补丁、本仓库有或可能有对应模型的族。规模取自
 ## D. 执行顺序（按「移植就对了」排的队，不再拿实测当门槛）
 
 1. `qsa_fast`：gather 稀疏注意力 —— **单行与多行都已移植**（`bdef8b1`、`ac2aaf3`），多行默认关（F 节的测量）；剩 `masked_decode_sdpa(_rows)` 与池化索引键侧车
-2. `row_exact_qmv` / `row_exact_gemv`：堆叠投影，一次 tiled 启动 —— **`row_exact_qmv` 已完成**（`756210c`），剩 `row_exact_gemv`（普通 Linear）与接线
+2. `row_exact_qmv` / `row_exact_gemv`：堆叠投影 —— **都已完成**：qmv `756210c`（并接进 `projectedTogether` 与 `o_proj`，`c911fde`/`c875082`），gemv 的接线与测试 `3d83b4f`（此前内核存在但无调用点、无测试）。可达性受 `attn_fused` 开关限制，见 G 节
 3. `attn_fused`：重新接回（依赖第 2 项才有意义）
 4. `qwen35_verify_qmm` —— **sg8 / split-K / msg / mma / vk_group_sg8 都已移植**（`3c64e00`、`6c3fd79`、`f4d8e8d`、`5bf8a1f`；group 版已接进注意力四投影的堆叠启动），整体**默认关**（`9ed221d` 的实测）；剩 armed 验证器与 `sums` 侧车。`qwen35_moe_weighted_sum` 经查是 prefill + M5 专用，不移植
 5. `_gate_up_topk_kernel` **已完成**（`05f1824`，fixture 重建后 `24ccb19` 恢复数值断言：1/2/3 行逐位相同）；`hc_fused` 的 `write=` 内核与**模型侧接线都已完成**（`5f42d96`、`436f03a`），默认关（p9 实测无差别）
