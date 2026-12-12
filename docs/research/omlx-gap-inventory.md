@@ -101,3 +101,8 @@ oMLX 有专门补丁、本仓库有或可能有对应模型的族。规模取自
 
 共同原因：oMLX 的这些内核与线程几何是在 class "d" GPU 和 M5 上调的，它的文档里也写明了只在 "d" 上启用
 `attn_fused`。移植是照搬，启用条件必须本机复核，这两件事分开做。
+
+## F. 被测量的空白挡住的项（2026-12-12）
+
+- **FP8 检查点加载在 `mlp_hyper_connection.block_inject_weight` 上 keyNotFound**（`Qwen4MtpDecodeTests`；固定深度与自适应深度两种配置同样失败）。索引里该键存在，`fuseInjectIfUniform` 由 12-09 `8d8508b`（DFlash2 那轮）引入，而 FP8 的 MTP 测量早于它 → 判定为那次改动留下的既有缺陷，不是这几轮的移植造成的。它挡住了 `MTPDepthController` 的端到端验证与原生 MTP 回归。
+- 全库测试偶发失败：同一条 QSA 用例合跑失败、单跑通过。这些内核测试翻转进程级静态量，`Qwen4KernelTestGate` 的锁覆盖不了跨文件并发，需要把它们放进显式 `.serialized` 套件。
