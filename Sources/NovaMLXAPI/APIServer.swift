@@ -999,7 +999,13 @@ public final class NovaMLXAPIServer: @unchecked Sendable {
                 // Their drafter store loads weights on demand at request time.
                 if let draftModelId = openAIReq.draftModel, !draftModelId.isEmpty {
                     let draftDir = NovaMLXPaths.directory(forModelId: draftModelId)
-                    let draftIsCompanion = NovaMLXEngine.isMtpDraftConfig(at: draftDir)
+                    // DSpark / DFlash / Qwen MTP heads are not chat models.
+                    // ensureModelReady refuses them, so a draft_model request
+                    // 404s before the engine's on-demand drafter store runs.
+                    let draftIsCompanion = inference.isCompanionReady(draftModelId)
+                        || NovaMLXEngine.isMtpDraftConfig(at: draftDir)
+                        || NovaMLXEngine.isDSparkDraftConfig(at: draftDir)
+                        || NovaMLXEngine.isDFlashDraftConfig(at: draftDir)
                         || FileManager.default.fileExists(
                             atPath: draftDir.appendingPathComponent("mtp.safetensors").path)
                     if !draftIsCompanion {
