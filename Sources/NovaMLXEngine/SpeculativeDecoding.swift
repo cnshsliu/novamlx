@@ -35,6 +35,8 @@ public struct DFlashRoundStats: Sendable {
     /// Time from the previous round's end to this round's start: the caller
     /// consuming the tokens (detokenize, stream, IPC).
     public var gapMs: Double = 0
+    /// Wall clock of the round's start (profiling: where a request's time goes).
+    public var roundStart = Date()
 
     public init(
         proposed: Int, accepted: Int, cap: Int,
@@ -895,6 +897,7 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
             )
             let end = Date()
             stats.roundMs = end.timeIntervalSince(roundStart) * 1000
+            stats.roundStart = roundStart
             stats.gapMs = lastRoundEnd.map { roundStart.timeIntervalSince($0) * 1000 } ?? 0
             lastRoundEnd = end
             onSpeculationRound?(stats)
