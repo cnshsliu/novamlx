@@ -18,7 +18,7 @@ oMLX 目录：`patches/mlx_vlm_qwen4_exp_compat/`（17,135 行，22 个含 Metal
 | oMLX | 规模 | 作用 | Swift 状态 | 备注 |
 |---|---|---|---|---|
 | `hc_fused.py`（`fused_forward`，decode/verify） | 1,933 行 | hyper-connection 的 norm/down/up/mix 折成 2–4 次启动 | **已移植** `MLXLMCommon/HyperConnectionFused.swift` | NAX、prefill、稠密路径没移 |
-| `hc_fused.py` 的 `write=`（延迟写回 / NAX） | 同上 | 残差写入延到下一次启动，省一次张量读 | **没有** | NAX 那半是 M5 专用；`write=` 本身 M4 也能用 |
+| `hc_fused.py` 的 `write=`（延迟写回 / NAX） | 同上 | 残差写入延到下一次启动，省一次张量读 | **部分**：`_WN_SOURCE` / `_WND_SOURCE` 与 `forward(_:write:)` 已移植（`5f42d96`，测试 mixed/inject/written 逐位相同），**尚未接进模型**：接线要改 `Qwen4ExpGatedResidual`，让层把 branch 交给下一个模块的 forward | NAX 那半是 M5 专用 |
 | `qwen35_moe_routed_decode.py` | 1,383 行 | 路由专家 + 共享专家两次启动；含 `_gate_up_topk_kernel`（≤3 行时把 top-k 折进 gate/up） | **已移植** `MoERoutedDecode.swift`；`_gate_up_topk_kernel` 也已移植（`05f1824`，`Qwen4GateUpTopkTests`） | 开关 `NOVAMLX_QWEN4_GATE_UP_TOPK` |
 | `qwen35_moe_router.py` | 805 行 | 路由 gemv + 每行 softmax/top-k/归一化 | **已移植** `MoERouterFused.swift` | 有 1 ulp 分数差，见 `Qwen4FusedRouterTests` |
 | `qwen35_gdn_prework.py`（`_QWEN4_VERIFY_STEP_SOURCE`） | 2,395 行 | GatedDeltaNet 一步折成一个内核（conv/SiLU/qk L2/衰减/状态更新） | **已移植** `Qwen4GDNStepFused.swift` | |
@@ -81,11 +81,23 @@ oMLX 有专门补丁、本仓库有或可能有对应模型的族。规模取自
 1. `qsa_fast`：gather 稀疏注意力 —— **单行 decode 已完成**（`bdef8b1`），剩多行验证版与池化索引键缓存— **decode 行已完成**，剩多行验证版与池化索引键缓存
 2. `row_exact_qmv` / `row_exact_gemv`：堆叠投影，一次 tiled 启动 —— **`row_exact_qmv` 已完成**（`756210c`），剩 `row_exact_gemv`（普通 Linear）与接线
 3. `attn_fused`：重新接回（依赖第 2 项才有意义）
-4. `qwen35_verify_qmm`、`batched_decode_qmm`、`qwen35_moe_weighted_sum`
-5. `_gate_up_topk_kernel` **已完成**（`05f1824`）、`hc_fused` 的 `write=` 待做
+4. `qwen35_verify_qmm` —— **sg8 / split-K / msg 已移植**（`3c64e00`、`6c3fd79`、`9ed221d`，默认关），剩 `mma`、`vk_group_sg8`、armed 验证器；`qwen35_moe_weighted_sum` 经查是 prefill + M5 专用，不移植
+5. `_gate_up_topk_kernel` **已完成**（`05f1824`）；`hc_fused` 的 `write=` 内核**已完成**（`5f42d96`），差模型侧接线
 6. `qwen35_packed_linear`、`qwen35_q4_mlp`、`qwen35_verify_sdpa_split`
 7. B 节里各模型族的解码内核（逐个族核对，先 DeepSeek V4.1 与 GLM-5.3，两边都有模型）
 8. C 节的开关类功能：草稿量化、自适应 MTP 深度、a8 prefill、PLE/engram SSD 卸载、specprefill、loopcd
 9. 未核实项补核：读正文，确认是否 M5 专用、是否真缺
 
 第 1–6 项都在 Qwen4 的解码路径上，可以直接接进现有 `Qwen4Exp.swift`。B、C 两节的绝大多数行状态标着「未核实」，动它们之前要先读 oMLX 正文确认前提，否则会像 `attn_fused` 那样白做一遍（那次是我照抄了只适用于普通 `Linear` 的门控条件，在 4-bit 检查点上永远不成立）。
+
+## E. M4 Max 上的实测记录（为什么三项移植默认关）
+
+| 项 | 提交 | 真实权重验证前向（开 / 关） | 结论 |
+|---|---|---|---|
+| `attn_fused` + 堆叠投影 | `c911fde` | 1/4/6/8 行：8.9/16.1/31/73 ms 对 8.2/12.2/14.5/16.7 ms | 默认关（`NOVAMLX_QWEN4_ATTN_FUSED=1` 开） |
+| `vk_qmm` 接 verify lm_head | `9ed221d` | 4/6/8 行：12.47/15.46/17.59 ms 对 12.48–12.62/15.17–15.23/17.08–17.39 ms | 默认关（`NOVAMLX_QWEN4_VERIFY_QMM=1` 开） |
+| 逐行 QSA gather（单行） | `bdef8b1` | 与掩码扫描逐位相同，KV 访问受预算封顶 | 默认开 |
+| QSA 窗口 gather | `ac2aaf3` + `5107758` | 掩码改成"恰好 k 块"后逐位相同 | 需先跑 mlx-lm 对照再默认开 |
+
+共同原因：oMLX 的这些内核与线程几何是在 class "d" GPU 和 M5 上调的，它的文档里也写明了只在 "d" 上启用
+`attn_fused`。移植是照搬，启用条件必须本机复核，这两件事分开做。
