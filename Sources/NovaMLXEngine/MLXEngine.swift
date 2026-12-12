@@ -1980,9 +1980,18 @@ public final class MLXEngine: InferenceEngineProtocol, @unchecked Sendable {
     }
 
     private func createGenerationTicket(promptTokens: Int, maxTokens: Int, bytesPerToken: Int = 262_144) -> WiredMemoryTicket {
+        // mlx-lm holds the wired limit at the recommended working set for the
+        // whole generate. The shared sum policy adds the weight reservation to
+        // a zero baseline, so the active generation ticket pulls the limit
+        // down to about the weight size. A separate fixed policy is taken as
+        // a max across policies. Putting this size on the sum policy would
+        // exceed the cap and stall admission.
+        if let recommended = GPU.maxRecommendedWorkingSetBytes(), recommended > 0 {
+            return MLXLMCommon.WiredFixedPolicy(limit: recommended).ticket(size: 1, kind: .active)
+        }
         let totalTokens = promptTokens + maxTokens
         let estimatedBytes = totalTokens * bytesPerToken
-        return wiredPolicy.ticket(size: estimatedBytes, kind: MLX.WiredMemoryTicketKind.active)
+        return wiredPolicy.ticket(size: estimatedBytes, kind: .active)
     }
 
     /// Admit a wired reservation without blocking model load forever.
