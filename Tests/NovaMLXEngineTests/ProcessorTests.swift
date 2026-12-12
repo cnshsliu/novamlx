@@ -9,7 +9,7 @@ import NovaMLXCore
 // TurnStopProcessor — stops generation on control token detection
 // ────────────────────────────────────────────────────────────
 
-@Suite("TurnStopProcessor Tests")
+@Suite("TurnStopProcessor Tests", .serialized)
 struct TurnStopProcessorTests {
 
     /// Helper: simple decode that joins ASCII codes to chars
@@ -24,6 +24,53 @@ struct TurnStopProcessorTests {
             if token == 101 { return "<|im_end|>" }
             return UnicodeScalar(token).map(String.init) ?? ""
         }.joined()
+    }
+
+        // MARK: - Tail decoding (the incremental stop scan)
+
+    /// A context-sensitive decoder, like byte-level BPE: a continuation piece
+    /// renders differently when its predecessor is missing, and a multi-byte
+    /// character split across two tokens only appears when both are present.
+    private static func bpeLikeDecode(_ tokens: [Int]) -> String {
+        // token >= 1000: half of a split multi-byte char (only renders with its pair)
+        var out = ""
+        for (index, token) in tokens.enumerated() {
+            switch token {
+            case 1: out += "He"
+            case 2: out += "llo"          // continuation: renders alone too
+            case 3: out += (index > 0 && tokens[index - 1] == 2) ? " wor" : "wor"
+            case 4: out += "ld<|im_end|>"
+            case 5: out += "\u{1F600}"    // 4-byte character, one token
+            case 6: out += (index > 0 && tokens[index - 1] == 1) ? "\u{00E9}" : ""
+            default: break
+            }
+        }
+        return out
+    }
+
+    /// The property the stop scan depends on: what the processor has seen must
+    /// contain the real text. A byte-level tokenizer renders a continuation piece
+    /// differently without its predecessor, which is what this checks.
+    @Test("a pattern that spans a merge boundary is detected")
+    func stopPatternAcrossMergeBoundaryDetected() {
+        let tsp = TurnStopProcessor(
+            stopPatterns: ["He\u{00E9}"], eosTokenIds: [99], decode: Self.bpeLikeDecode)
+        tsp.prompt(MLXArray([Int32(0)]))
+        tsp.didSample(token: MLXArray(Int32(1)))
+        tsp.didSample(token: MLXArray(Int32(6)))
+        #expect(Self.bpeLikeDecode([1, 6]) == "He\u{00E9}")
+        #expect(tsp.isConstraining)
+    }
+
+    @Test("a stop pattern split across token boundaries is still detected")
+    func stopPatternStraddlingTokensDetected() {
+        let tsp = TurnStopProcessor(
+            stopPatterns: ["ld<|im_end|>"], eosTokenIds: [99], decode: Self.bpeLikeDecode)
+        tsp.prompt(MLXArray([Int32(0)]))
+        for token in [1, 2, 3, 4] {
+            tsp.didSample(token: MLXArray(Int32(token)))
+        }
+        #expect(tsp.isConstraining)
     }
 
     // MARK: - State transitions
