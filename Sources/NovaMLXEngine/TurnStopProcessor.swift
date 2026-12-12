@@ -89,26 +89,32 @@ public final class TurnStopProcessor: LogitProcessor, @unchecked Sendable {
         let tokenId = token.item(Int.self)
         tokenBuffer.append(tokenId)
 
-        let newDecoded = decode(tokenBuffer)
-        if newDecoded.count > decodedLength {
-            decodedText = newDecoded
-            decodedLength = newDecoded.count
+        // Decoding the whole generation on every token is O(n) per token and
+        // showed up as a growing gap under the GPU round time on long answers.
+        // A short tail is enough: stop strings sit at the append boundary, and
+        // the retained text is what the pattern scan sees.
+        let lookback = min(8, tokenBuffer.count)
+        let tail = Array(tokenBuffer.suffix(lookback))
+        let tailNow = decode(tail)
+        let tailBefore = lookback == 1 ? "" : decode(Array(tail.dropLast()))
+        let common = tailNow.commonPrefix(with: tailBefore)
+        let added = tailNow.dropFirst(common.count)
+        guard !added.isEmpty else { return }
 
-            // Check control token patterns (byte-level literal scan; 824 patterns for
-            // Ling-3.x cost ~8.5 ms per token through String.contains)
-            if stopScanner.containsMatch(in: decodedText) {
-                state = .stopDetected
-                return
-            }
+        decodedText.append(contentsOf: added)
+        decodedLength = decodedText.count
+        let scan = decodedText.count > 512 ? String(decodedText.suffix(512)) : decodedText
 
-            // Check bare multi-turn hallucination patterns (after enough tokens
-            // to avoid false positives on short outputs)
-            if tokenBuffer.count > hallucinationThreshold, !hallucinationPatterns.isEmpty,
-               hallucinationScanner.containsMatch(in: decodedText)
-            {
-                state = .stopDetected
-                return
-            }
+        if stopScanner.containsMatch(in: scan) {
+            state = .stopDetected
+            return
+        }
+
+        if tokenBuffer.count > hallucinationThreshold, !hallucinationPatterns.isEmpty,
+           hallucinationScanner.containsMatch(in: scan)
+        {
+            state = .stopDetected
+            return
         }
     }
 }
