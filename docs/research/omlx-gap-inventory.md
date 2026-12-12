@@ -24,7 +24,7 @@ oMLX 目录：`patches/mlx_vlm_qwen4_exp_compat/`（17,135 行，22 个含 Metal
 | `qwen35_gdn_prework.py`（`_QWEN4_VERIFY_STEP_SOURCE`） | 2,395 行 | GatedDeltaNet 一步折成一个内核（conv/SiLU/qk L2/衰减/状态更新） | **已移植** `Qwen4GDNStepFused.swift` | |
 | `qwen35_gdn_verify_fused.py` | 838 行 | 验证块的另一套 GDN 内核：不存逐步状态，缓存 k/v/a/b 行后惰性重放 | **部分**：Swift 回滚时重算保留前缀（`Qwen4Exp.swift` 的 `dflashRollback`） | 设计不同，不是简单没移 |
 | `attn_fused.py` | 726 行 | 注意力：q/k norm + MRoPE 一次，SDPA + 门控两次 | **移过又删**：内核单独移植后实测 1 行验证 8.2 ms 对基线 8.1–8.7 ms，无提升，已回退。**按「全部移植」的要求需要重新接回**，且必须配上 `row_exact_qmv` 的堆叠投影才可能有效 | oMLX 仅在 GPU 类 "d" 启用；本机 M4 Max 是 "s" |
-| `row_exact_qmv.py` / `row_exact_gemv.py` | 918 / 未计 | 多个量化线性一次 tiled 启动，保证每行与单行解码逐位一致 | **没有** | `attn_fused`、堆叠投影的前提 |
+| `row_exact_qmv.py` / `row_exact_gemv.py` | 918 / 121 | 多个量化线性一次 tiled 启动，保证每行与单行解码逐位一致 | **已移植** `MLXLMCommon/RowExactQMV.swift` + `RowExactQMVKernels.swift`（`756210c`，`RowExactQMVTests`）；`row_exact_gemv.py`（普通 Linear 版）**没有** | 尚未接进模型，接法见下一条 |
 | `qsa_fast.py` | 2,253 行 | 稀疏 QSA：按块选中的 gather 注意力、decode 块选择掩码、池化索引键 | **部分**：decode 行的 gather 已移植（`Qwen4Exp.swift`，提交 `mlx-swift-lm` 的 “gathered QSA decode rows”）；多行验证版 `contiguous_causal_gathered_qsa`、`masked_decode_sdpa(_rows)`、池化索引键缓存 **没有** | 长上下文唯一随长度变差的路径，优先级最高 |
 | `qsa_batch_rows.py` / `qsa_nax.py` | 未计 | 批量行的 QSA / NAX 版 | **没有** / M5 专用 | |
 | `qwen35_verify_qmm.py` | 1,700 行 | 验证形状（M = 1 + 草稿深度）的量化矩阵乘，普通 qmm 在这种行数上每行代价高 | **没有** | 中等价值，正文未读 |
@@ -79,7 +79,7 @@ oMLX 有专门补丁、本仓库有或可能有对应模型的族。规模取自
 ## D. 执行顺序（按「移植就对了」排的队，不再拿实测当门槛）
 
 1. `qsa_fast`：gather 稀疏注意力 —— **单行 decode 已完成**（`bdef8b1`），剩多行验证版与池化索引键缓存— **decode 行已完成**，剩多行验证版与池化索引键缓存
-2. `row_exact_qmv` / `row_exact_gemv`：堆叠投影，一次 tiled 启动
+2. `row_exact_qmv` / `row_exact_gemv`：堆叠投影，一次 tiled 启动 —— **`row_exact_qmv` 已完成**（`756210c`），剩 `row_exact_gemv`（普通 Linear）与接线
 3. `attn_fused`：重新接回（依赖第 2 项才有意义）
 4. `qwen35_verify_qmm`、`batched_decode_qmm`、`qwen35_moe_weighted_sum`
 5. `_gate_up_topk_kernel` **已完成**（`05f1824`）、`hc_fused` 的 `write=` 待做
