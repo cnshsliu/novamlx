@@ -448,6 +448,9 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
         let weights = Self.readSafetensors(at: dir)
         guard !weights.isEmpty else { return }
         if (try? loadBlockWeights(weights)) != nil {
+            // A checkpoint that already ships quantized was handled inside
+            // `loadBlockWeights`; this covers the bf16 drafters.
+            _ = Self.quantizeDrafter(self)
             hasBlockWeights = true
             hasSpeculativeWeights = true
             NovaMLXLog.info(
@@ -585,6 +588,38 @@ public final class DFlashDraftModel: Module, LanguageModel, KVCacheDimensionProv
         }
         Self.quantizeForCheckpoint(self, weights: filtered)
         try update(parameters: ModuleParameters.unflattened(filtered), verify: [.all])
+    }
+
+    /// oMLX `quantize_drafter` (`dflash_draft_quant_enabled`): affine-quantize the
+    /// drafter's own Linear layers at load, so a bf16 checkpoint does not pay a
+    /// full-width weight read on every draft. `NOVAMLX_DFLASH_DRAFT_QUANT=1`
+    /// enables it, with `NOVAMLX_DFLASH_DRAFT_BITS` /
+    /// `NOVAMLX_DFLASH_DRAFT_GROUP_SIZE`; only layers whose input dimension is a
+    /// whole number of groups qualify, exactly as oMLX's predicate.
+    ///
+    /// Off by default here (oMLX also defaults it off at the call site): the
+    /// draft-side accept rate has to be measured per drafter before turning it on,
+    /// because a quantized trunk changes which tokens the selector proposes.
+    static func quantizeDrafter(_ model: Module) -> Int {
+        guard ProcessInfo.processInfo.environment["NOVAMLX_DFLASH_DRAFT_QUANT"] == "1"
+        else { return 0 }
+        let bits = Int(ProcessInfo.processInfo.environment["NOVAMLX_DFLASH_DRAFT_BITS"] ?? "") ?? 4
+        let groupSize =
+            Int(ProcessInfo.processInfo.environment["NOVAMLX_DFLASH_DRAFT_GROUP_SIZE"] ?? "") ?? 64
+        var count = 0
+        quantize(model: model) { _, module in
+            guard let linear = module as? Linear, linear.bias == nil,
+                linear.weight.dim(-1) % groupSize == 0,
+                [2, 4, 8].contains(bits)
+            else { return nil }
+            count += 1
+            return (groupSize, bits, .affine)
+        }
+        if count > 0 {
+            NovaMLXLog.info(
+                "[DFlash] quantized drafter: \(count) linear layers at \(bits)-bit group \(groupSize)")
+        }
+        return count
     }
 
     /// Affine-quantized drafters (exalandru `Qwen4-35B-A3B-Dflash2-MLX-4bit`) ship
