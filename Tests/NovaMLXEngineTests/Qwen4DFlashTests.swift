@@ -125,8 +125,11 @@ struct Qwen4DFlashEndToEndTests {
                     gaps.draft += r.draftMs; gaps.verify += r.verifyMs; gaps.accept += r.acceptMs; gaps.roll += r.rollbackMs
                 }
                 let t0 = Date()
+                let hc0 = HyperConnectionFused.writeRounds, gemv0 = RowExactGemv.traceCount
                 while out.count < steps, let t = it.next() { out.append(t) }
-                lines.append("roundMs=\(String(format: "%.1f", gaps.round)) gapMs=\(String(format: "%.1f", gaps.gap)) bigGaps=\(gaps.big) dense=\(gaps.dense) draft=\(Int(gaps.draft)) verify=\(Int(gaps.verify)) accept=\(Int(gaps.accept)) roll=\(Int(gaps.roll))")
+                gaps.hcWrite = HyperConnectionFused.writeRounds - hc0
+                gaps.rowExactGemv = RowExactGemv.traceCount - gemv0
+                lines.append("roundMs=\(String(format: "%.1f", gaps.round)) gapMs=\(String(format: "%.1f", gaps.gap)) bigGaps=\(gaps.big) dense=\(gaps.dense) draft=\(Int(gaps.draft)) verify=\(Int(gaps.verify)) accept=\(Int(gaps.accept)) roll=\(Int(gaps.roll)) hcWrite=\(gaps.hcWrite) rowExactGemv=\(gaps.rowExactGemv)")
                 let dt = Date().timeIntervalSince(t0)
                 var rounds: [String] = []
                 _ = rounds
@@ -313,6 +316,10 @@ struct Qwen4BlockProfileTests {
 final class GapBox: @unchecked Sendable {
     var round = 0.0, gap = 0.0, big = 0, dense = 0
     var draft = 0.0, verify = 0.0, accept = 0.0, roll = 0.0
+    /// Rounds that took the deferred HC residual write (oMLX `hc_fused write=`).
+    var hcWrite = 0
+    /// Projections that went through the row-exact plain-`Linear` kernel.
+    var rowExactGemv = 0
     func add(_ r: Double, _ g: Double) { round += r; gap += g; if g > 5 { big += 1 } }
 }
 
