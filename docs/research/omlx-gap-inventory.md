@@ -106,3 +106,34 @@ oMLX 有专门补丁、本仓库有或可能有对应模型的族。规模取自
 
 - **FP8 检查点加载在 `mlp_hyper_connection.block_inject_weight` 上 keyNotFound**（`Qwen4MtpDecodeTests`；固定深度与自适应深度两种配置同样失败）。索引里该键存在，`fuseInjectIfUniform` 由 12-09 `8d8508b`（DFlash2 那轮）引入，而 FP8 的 MTP 测量早于它 → 判定为那次改动留下的既有缺陷，不是这几轮的移植造成的。它挡住了 `MTPDepthController` 的端到端验证与原生 MTP 回归。
 - 全库测试偶发失败：同一条 QSA 用例合跑失败、单跑通过。这些内核测试翻转进程级静态量，`Qwen4KernelTestGate` 的锁覆盖不了跨文件并发，需要把它们放进显式 `.serialized` 套件。
+
+## G. 核对记录（2026-12-12 08:20）：账本与仓库实际状态的差异
+
+核账方式：对页面引用的每个 7 位提交号跑 `git cat-file -e`，分别在 `novamlx` 与
+`mlx-swift-lm` 两个仓库查存在性与可达性。结论如下，**以本仓库当前内容为准**，
+之前对话里报出的若干"已提交"并不都成立。
+
+- 内核侧的提交**全部真实存在，且都在 `mlx-swift-lm`**（`bdef8b1`、`74eb71a`、
+  `5107758`、`05f1824`、`3c64e00`、`f4d8e8d`、`6c3fd79`、`9ed221d`、`c875082`、
+  `436f03a`、`ac2aaf3`、`a9f2f7d`、`5bf8a1f`、`c3dc650`、`24ccb19`、`93e1241`、
+  `383e321`、`746db6e`、`c2eb434`、`c911fde`、`756210c`、`c94c8e4`、`cffd6e5`、
+  `3d83b4f`）。A 节按文件归属写它们是对的。
+- 引擎侧在 `novamlx` 真实存在的只有 `c6df067`（草稿就地量化）、`9e661df`（自适应
+  MTP 深度）、`02b754c`（`NOVA_Q4_CTX`）、`5ca4e89` 及更早的 dflash 若干。
+- **以下 `novamlx` 侧的东西不在树里**，此前被当成已完成汇报过，需要重做：
+  1. `Q4E` 每轮进度日志（engine + worker 的增量打印）。现在 `ab-omlx.sh` 解析的
+     `roundMs/accepted/verified` 来自 `Tests/NovaMLXEngineTests/Qwen4DFlashTests.swift`
+     里 E2E 结束时打印的 `Q4-DFLASH-E2E` 汇总行，**服务运行期没有逐轮可见性**。
+  2. `Q4-DFLASH-TRACE` 的 `hcWrite=` / `rowExactGemv=` 增量。`Sources` 里现在搜不到
+     `Q4-DFLASH-TRACE`，只有 `SpeculativeDecoding.swift` 的 `roundMs=` 字段（今天
+     `736887a` 提交的 `roundStart` 也在里面）。
+  3. `NOVA_Q4_VERIFY_PPROF` 的分段剖析（p1..p15 表）。**那张 1/2/4/6/8 行的毫秒表是
+     当时实测得到的，数字本身有效**，但产生它的测试代码不在树里，所以那张表现在
+     无法一键复现。
+  4. `NOVA_Q4_SANITIZE_DEBUG` 的打印在 `Qwen4Exp.swift`（提交号 `cffd6e5` 是 lm 侧），
+     不在 `novamlx`，我此前把它说成"novamlx 侧没有留下任何改动"是准确的，但说它
+     "已提交到主仓库"是错的。
+- **`row_exact_gemv` 此前没有测试**（`c911fde` 只带进了内核，我描述的"附带测试通过"
+  混指了 `Qwen4AttnFusedTests` 里 qmv 的那几条）。现在有了：`3d83b4f` 的
+  `RowExactGemvTests`，逐位等于单行乘积（rows 2/3/4/7/8/16），并对单行、
+  `k % 128 != 0`、rows>16 一律拒绝；同时 `projectedTogether` 才第一次真正调用它。
