@@ -81,11 +81,11 @@ oMLX 有专门补丁、本仓库有或可能有对应模型的族。规模取自
 1. `qsa_fast`：gather 稀疏注意力 —— **单行与多行都已移植**（`bdef8b1`、`ac2aaf3`），多行默认关（F 节的测量）；剩 `masked_decode_sdpa(_rows)` 与池化索引键侧车
 2. `row_exact_qmv` / `row_exact_gemv`：堆叠投影，一次 tiled 启动 —— **`row_exact_qmv` 已完成**（`756210c`），剩 `row_exact_gemv`（普通 Linear）与接线
 3. `attn_fused`：重新接回（依赖第 2 项才有意义）
-4. `qwen35_verify_qmm` —— **sg8 / split-K / msg 已移植**（`3c64e00`、`6c3fd79`、`9ed221d`，默认关），剩 `mma`、`vk_group_sg8`、armed 验证器；`qwen35_moe_weighted_sum` 经查是 prefill + M5 专用，不移植
-5. `_gate_up_topk_kernel` **已完成**（`05f1824`）；`hc_fused` 的 `write=` 内核**已完成**（`5f42d96`），差模型侧接线
+4. `qwen35_verify_qmm` —— **sg8 / split-K / msg / mma / vk_group_sg8 都已移植**（`3c64e00`、`6c3fd79`、`f4d8e8d`、`5bf8a1f`；group 版已接进注意力四投影的堆叠启动），整体**默认关**（`9ed221d` 的实测）；剩 armed 验证器与 `sums` 侧车。`qwen35_moe_weighted_sum` 经查是 prefill + M5 专用，不移植
+5. `_gate_up_topk_kernel` **已完成**（`05f1824`，fixture 重建后 `24ccb19` 恢复数值断言：1/2/3 行逐位相同）；`hc_fused` 的 `write=` 内核与**模型侧接线都已完成**（`5f42d96`、`436f03a`），默认关（p9 实测无差别）
 6. `qwen35_packed_linear`、`qwen35_q4_mlp`、`qwen35_verify_sdpa_split`
 7. B 节里各模型族的解码内核（逐个族核对，先 DeepSeek V4.1 与 GLM-5.3，两边都有模型）
-8. C 节的开关类功能：草稿量化、自适应 MTP 深度、a8 prefill、PLE/engram SSD 卸载、specprefill、loopcd
+8. C 节的开关类功能：**草稿就地量化已移植**（`c6df067`，默认关）、**自适应 MTP 深度已移植**（`9e661df`，默认关；端到端被 F 节的 FP8 加载缺陷挡住）；a8 prefill、PLE/engram SSD 卸载、specprefill、loopcd 未做
 9. 未核实项补核：读正文，确认是否 M5 专用、是否真缺
 
 第 1–6 项都在 Qwen4 的解码路径上，可以直接接进现有 `Qwen4Exp.swift`。B、C 两节的绝大多数行状态标着「未核实」，动它们之前要先读 oMLX 正文确认前提，否则会像 `attn_fused` 那样白做一遍（那次是我照抄了只适用于普通 `Linear` 的门控条件，在 4-bit 检查点上永远不成立）。
