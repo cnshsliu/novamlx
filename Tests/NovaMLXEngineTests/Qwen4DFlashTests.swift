@@ -146,7 +146,17 @@ struct Qwen4DFlashEndToEndTests {
             try model.prepare()
             let input = LMInput(tokens: MLXArray(ids.map { Int32($0) }))
             let params = GenerateParameters(maxTokens: steps, temperature: 0)
-            var plain = try TokenIterator(input: input, model: model, parameters: params)
+            let diagnose = ProcessInfo.processInfo.environment["NOVA_Q4_DIFF"] == "1"
+            let probe = Q4GreedyProbe()
+            var plain: TokenIterator
+            if diagnose {
+                probe.cache = try model.newCache(parameters: params)
+                plain = try TokenIterator(
+                    input: input, model: model, cache: probe.cache, processor: params.processor(),
+                    sampler: probe, prefill: params.prefill, maxTokens: steps)
+            } else {
+                plain = try TokenIterator(input: input, model: model, parameters: params)
+            }
             var reference = [Int]()
             while reference.count < steps, let t = plain.next() { reference.append(t) }
             if ProcessInfo.processInfo.environment["NOVA_Q4_DRAFT_STAGES"] == "1",
@@ -175,6 +185,21 @@ struct Qwen4DFlashEndToEndTests {
                         maxOverride: Int(ProcessInfo.processInfo.environment["NOVA_Q4_VERIFY_MAX"] ?? "")))
                 else { lines.append("no-dflash"); continue }
                 var out = [Int]()
+                var mismatch: (index: Int, logits: MLXArray, detail: String)?
+                var previousCache = "prefill"
+                if diagnose {
+                    it.inspectVerify = { start, committed, logits, cache in
+                        guard mismatch == nil else { return }
+                        for (row, id) in committed.enumerated() {
+                            let i = start + row
+                            if i < reference.count, id != reference[i] {
+                                let detail = "start=\(start) row=\(row) width=\(logits.dim(1)) committed=\(committed.count) before=\(previousCache) verify=\(Q4GreedyProbe.summary(cache))"
+                                mismatch = (i, logits[0, row, 0...], detail)
+                                break
+                            }
+                        }
+                    }
+                }
                 let gaps = GapBox()
                 it.onSpeculationRound = { r in
                     gaps.add(r.roundMs, r.gapMs); if r.cap == 0 { gaps.dense += 1 }
@@ -183,7 +208,10 @@ struct Qwen4DFlashEndToEndTests {
                 let trace = Qwen4PathTrace()
                 let t0 = Date()
                 Qwen4PathTrace.$current.withValue(trace) {
-                    while out.count < steps, let t = it.next() { out.append(t) }
+                    while out.count < steps, let t = it.next() {
+                        out.append(t)
+                        if diagnose, mismatch == nil { previousCache = Q4GreedyProbe.summary(it.mainCache) }
+                    }
                 }
                 let dt = Date().timeIntervalSince(t0)
                 lines.append("roundMs=\(String(format: "%.1f", gaps.round)) gapMs=\(String(format: "%.1f", gaps.gap)) bigGaps=\(gaps.big) dense=\(gaps.dense) draft=\(Int(gaps.draft)) verify=\(Int(gaps.verify)) accept=\(Int(gaps.accept)) roll=\(Int(gaps.roll))"
@@ -193,6 +221,21 @@ struct Qwen4DFlashEndToEndTests {
                 let firstDiff = zip(out, reference).enumerated().first { $0.element.0 != $0.element.1 }?.offset
                 lines.append("replay=\(replay) n=\(out.count) accepted=\(it.totalAccepted)/\(it.totalProposed) "
                     + "tok/s=\(String(format: "%.1f", Double(out.count) / dt)) firstDiff=\(firstDiff.map(String.init) ?? "none")")
+                if diagnose, let i = firstDiff {
+                    let hit = try #require(mismatch)
+                    #expect(hit.index == i)
+                    let a = reference[i], b = out[i]
+                    print("Q4-DIFF replay=\(replay) index=\(i) prompt=\(ids.count) plainID=\(a) flashID=\(b) plainCache=\(probe.states[i]) \(hit.detail)")
+                    for (name, row) in [("plain", probe.rows[i]), ("flash", hit.logits)] {
+                        let values = row.asType(.float32).asArray(Float.self)
+                        let top = values.indices.sorted { values[$0] > values[$1] }.prefix(10)
+                        let listing = top.map { id in
+                            let text = tokenizer.decode(tokenIds: [id], skipSpecialTokens: false)
+                            return "\(id):\(String(reflecting: text))=\(values[id])"
+                        }
+                        print("Q4-DIFF \(name) dtype=\(row.dtype) plainMinusFlash=\(values[a] - values[b]) top10=\(listing.joined(separator: ", "))")
+                    }
+                }
                 #expect(firstDiff == nil || firstDiff! > 100, "diverged early at \(firstDiff ?? -1)")
             }
             return lines
@@ -369,6 +412,28 @@ struct Qwen4BlockProfileTests {
     }
 }
 
+
+/// Capture the exact plain sampler inputs. TokenIterator computes one token
+/// ahead, so use sample order, not the number of calls to next().
+private final class Q4GreedyProbe: LogitSampler {
+    var cache = [KVCache]()
+    var rows = [MLXArray]()
+    var states = [String]()
+
+    func sample(logits: MLXArray) -> MLXArray {
+        rows.append(logits[0])
+        states.append(Self.summary(cache))
+        return ArgMaxSampler().sample(logits: logits)
+    }
+
+    static func summary(_ cache: [KVCache]) -> String {
+        let qsa = cache.compactMap { $0 as? QSAKVCache }
+        let lengths = Set(qsa.map { "\($0.offset)/\($0.indexKeys?.dim(1) ?? -1)/\($0.indexPositionIds?.dim(-1) ?? -1)" })
+        let recurrent = cache.compactMap { $0 as? ArraysCache }
+        let slots = Set(recurrent.map { $0.state.count })
+        return "QSA[\(qsa.count)](kv/index/pos)=\(lengths.sorted()) recurrent[\(recurrent.count)]slots=\(slots.sorted())"
+    }
+}
 
 final class GapBox: @unchecked Sendable {
     var round = 0.0, gap = 0.0, big = 0, dense = 0

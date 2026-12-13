@@ -436,6 +436,10 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
     public var totalProposed = 0
     public var totalAccepted = 0
     public var onSpeculationRound: (@Sendable (DFlashRoundStats) -> Void)?
+    /// Synchronous diagnostic only: output offset, committed IDs, target logits
+    /// [1, verify width, vocabulary], and live cache before rollback. Never
+    /// substitute replay logits: those did not decide the emitted tokens.
+    var inspectVerify: ((Int, [Int], MLXArray, [KVCache]) -> Void)?
     public var state: LMOutput.State? { nil }
 
     private var pendingTokens = [Int]()
@@ -823,6 +827,9 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
             fusedLength: step.fused.ndim >= 2 ? step.fused.dim(1) : 0,
             accepted: result.accepted
         )
+        if decision.acceptNormally {
+            inspectVerify?(tokenCount, result.committed, step.logits, mainCache)
+        }
         let tRoll = Date()
         defer { hooks?.setRecording?(false) }
         if decision.acceptNormally, hooks != nil, decision.nRejected > 0,
@@ -1000,6 +1007,7 @@ public struct DFlashTokenIterator: TokenIteratorProtocol {
         eval(step.fused)
         lastLogits = step.logits
         lastHidden = step.fused
+        inspectVerify?(tokenCount, [token], step.logits, mainCache)
         pendingTokens.append(token)
         pending = token
         processor?.didSample(token: MLXArray([Int32(token)]))
