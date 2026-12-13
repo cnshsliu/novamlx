@@ -146,7 +146,8 @@ struct Qwen4DFlashEndToEndTests {
             try model.prepare()
             let input = LMInput(tokens: MLXArray(ids.map { Int32($0) }))
             let params = GenerateParameters(maxTokens: steps, temperature: 0)
-            let diagnose = ProcessInfo.processInfo.environment["NOVA_Q4_DIFF"] == "1"
+            let lens = ProcessInfo.processInfo.environment["NOVA_Q4_LENS"] == "1"
+            let diagnose = lens || ProcessInfo.processInfo.environment["NOVA_Q4_DIFF"] == "1"
             let probe = Q4GreedyProbe()
             var plain: TokenIterator
             if diagnose {
@@ -158,7 +159,24 @@ struct Qwen4DFlashEndToEndTests {
                 plain = try TokenIterator(input: input, model: model, parameters: params)
             }
             var reference = [Int]()
-            while reference.count < steps, let t = plain.next() { reference.append(t) }
+            var plainLayers = [Int: [MLXArray]]()
+            let targets = Set((ProcessInfo.processInfo.environment["NOVA_Q4_LENS_AT"] ?? "26,66")
+                .split(separator: ",").compactMap { Int($0) })
+            while reference.count < steps {
+                let sampleIndex = probe.rows.count
+                let token: Int?
+                if lens && targets.contains(sampleIndex) {
+                    let capture = Q4LensCapture()
+                    token = Qwen4ExpDecoderLayer.$residualProbe.withValue({ capture.append($0, $1) }) {
+                        plain.next()
+                    }
+                    plainLayers[sampleIndex] = capture.layers
+                } else {
+                    token = plain.next()
+                }
+                guard let token else { break }
+                reference.append(token)
+            }
             if ProcessInfo.processInfo.environment["NOVA_Q4_DRAFT_STAGES"] == "1",
                let hooks = DFlashHooks.make(model: model),
                let drafter = dflashDrafterReady(model, draftModelId: draftId)
@@ -186,15 +204,21 @@ struct Qwen4DFlashEndToEndTests {
                 else { lines.append("no-dflash"); continue }
                 var out = [Int]()
                 var mismatch: (index: Int, logits: MLXArray, detail: String)?
+                let window = Q4LensCapture()
+                var flashLayers = [MLXArray]()
                 var previousCache = "prefill"
                 if diagnose {
                     it.inspectVerify = { start, committed, logits, cache in
+                        defer { window.layers.removeAll(keepingCapacity: true) }
                         guard mismatch == nil else { return }
                         for (row, id) in committed.enumerated() {
                             let i = start + row
                             if i < reference.count, id != reference[i] {
                                 let detail = "start=\(start) row=\(row) width=\(logits.dim(1)) committed=\(committed.count) before=\(previousCache) verify=\(Q4GreedyProbe.summary(cache))"
                                 mismatch = (i, logits[0, row, 0...], detail)
+                                if lens {
+                                    flashLayers = window.layers.map { $0[0..., row..<(row + 1), 0...] }
+                                }
                                 break
                             }
                         }
@@ -208,8 +232,20 @@ struct Qwen4DFlashEndToEndTests {
                 let trace = Qwen4PathTrace()
                 let t0 = Date()
                 Qwen4PathTrace.$current.withValue(trace) {
-                    while out.count < steps, let t = it.next() {
-                        out.append(t)
+                    while out.count < steps {
+                        let token: Int?
+                        if lens && mismatch == nil {
+                            // next() may replay after inspectVerify. Do not let that
+                            // second forward leak into the next verification window.
+                            window.layers.removeAll(keepingCapacity: true)
+                            token = Qwen4ExpDecoderLayer.$residualProbe.withValue({ window.append($0, $1) }) {
+                                it.next()
+                            }
+                        } else {
+                            token = it.next()
+                        }
+                        guard let token else { break }
+                        out.append(token)
                         if diagnose, mismatch == nil { previousCache = Q4GreedyProbe.summary(it.mainCache) }
                     }
                 }
@@ -225,6 +261,12 @@ struct Qwen4DFlashEndToEndTests {
                     let hit = try #require(mismatch)
                     #expect(hit.index == i)
                     let a = reference[i], b = out[i]
+                    if lens, let plainRows = plainLayers[i] {
+                        let text = try #require(DFlashHooks.qwen4Text(model))
+                        try Q4LensCapture.report(text, i, a, b, plainRows, flashLayers, probe.rows[i], hit.logits)
+                    } else if lens {
+                        Issue.record("Rerun with NOVA_Q4_LENS_AT=\(i) to capture this mismatch")
+                    }
                     print("Q4-DIFF replay=\(replay) index=\(i) prompt=\(ids.count) plainID=\(a) flashID=\(b) plainCache=\(probe.states[i]) \(hit.detail)")
                     for (name, row) in [("plain", probe.rows[i]), ("flash", hit.logits)] {
                         let values = row.asType(.float32).asArray(Float.self)
@@ -412,6 +454,50 @@ struct Qwen4BlockProfileTests {
     }
 }
 
+
+/// Local to one synchronous iterator call on the model executor. Retain only
+/// the winning verification window, before any rollback or replay.
+private final class Q4LensCapture: @unchecked Sendable {
+    var layers = [MLXArray]()
+
+    func append(_ attention: MLXArray, _ output: MLXArray) {
+        layers.append(attention)
+        layers.append(output)
+    }
+
+    static func report(
+        _ text: Qwen4ExpTextModel, _ index: Int, _ a: Int, _ b: Int,
+        _ plain: [MLXArray], _ flash: [MLXArray], _ actualPlain: MLXArray, _ actualFlash: MLXArray
+    ) throws {
+        let layers = text.model.layers
+        try #require(plain.count == 2 * layers.count)
+        try #require(flash.count == plain.count)
+        func pair(_ logits: MLXArray) -> [Float] {
+            let flat = logits.reshaped([-1]).asType(.float32)
+            return [flat[a].item(Float.self), flat[b].item(Float.self)]
+        }
+        func readout(_ x: MLXArray) -> [Float] {
+            // Force both paths through identical single-row mixer/head geometry.
+            pair(text.dflashLmHead(text.model.mixer.mixOnly(x)))
+        }
+        let actualP = pair(actualPlain), actualF = pair(actualFlash)
+        var previous: Float = 0
+        for j in plain.indices {
+            let p = readout(plain[j]), f = readout(flash[j])
+            let pm = p[0] - p[1], fm = f[0] - f[1], delta = fm - pm
+            let x = plain[j].asType(.float32), y = flash[j].asType(.float32)
+            let rms = sqrt(MLX.mean((x - y) * (x - y)).item(Float.self))
+            let stage = j % 2 == 1 ? "MoE" : (layers[j / 2].isLinear ? "GDN" : "QSA")
+            print("Q4-LENS index=\(index) layer=\(j / 2) stage=\(stage) plain=\(pm) flash=\(fm) delta=\(delta) change=\(delta - previous) rms=\(rms)")
+            previous = delta
+            if j == plain.count - 1 {
+                print("Q4-CHECK index=\(index) plain=\(p) original=\(actualP) flash=\(f) original=\(actualF)")
+                #expect(p == actualP)
+                #expect(f == actualF)
+            }
+        }
+    }
+}
 
 /// Capture the exact plain sampler inputs. TokenIterator computes one token
 /// ahead, so use sample order, not the number of calls to next().

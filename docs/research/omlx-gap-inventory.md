@@ -137,3 +137,22 @@ oMLX 有专门补丁、本仓库有或可能有对应模型的族。规模取自
 - 教训：**断言"不存在/丢失"前，先把树里真实存在的标识符列全**（`grep -rn "NOVA_Q4"
   Tests Sources`、`grep -rn "DFlash:" Sources`），一次记忆式 grep 不命中不构成证据。
   上一条待办"重建丢失的仪器"据此作废。
+
+## H. 首次分歧的 Logit Lens
+
+```bash
+NOVA_Q4_LENS=1 NOVA_Q4_DFLASH_E2E=1 NOVAMLX_QWEN4_HC_WRITE=0 NOVAMLX_QWEN4_ATTN_FUSED=0 \
+  Scripts/test-release.sh --filter Qwen4DFlashEndToEndTests > /tmp/q4-lens-release.log 2>&1
+python3 Scripts/q4-logit-lens.py /tmp/q4-lens-release.log
+```
+
+`NOVA_Q4_LENS_AT` 默认采集普通解码输出索引 `26,66`，若首次分歧改变，按日志提示改索引重跑。两种路径都对同一位置的残差应用单行最终混合器和输出头。层号从 0 开始；每层在 GDN/QSA 后和 MoE 后各读一次。分差为普通解码胜者的 logit 减 DFlash 胜者的 logit；`delta` 为 DFlash 分差减普通分差，`change` 是相邻读数的 delta 之差。负的 change 表示相对偏向 DFlash 胜者。最终读数必须与实际采样的两个 logits 相同，才采信曲线。E2E 原有的一致性断言独立保留。
+
+2026-12-13，M4 Max，4-bit text，`mlx-swift-lm` `f023be8`：两次 40 层 × 2 子层，最终四对 logits 均精确复现；原 `firstDiff > 100` 断言仍失败。
+
+| 输出索引 | 首个非零 RMS | 最大单步 change | 最大累计偏移（首次） | 持续排名分歧开始 | 最终 delta |
+|---|---|---|---|---|---|
+| 26，in-place | L1 GDN 5.19e-6 | L37 GDN −0.65625 | L32 MoE −1.53125 | L39 MoE | −0.25 |
+| 66，replay | L1 GDN 6.15e-6 | L38 MoE −1.0 | L38 MoE −1.5 | L38 MoE | −1.5 |
+
+最大绝对 change 不等于最大累计偏差，也不证明该子层的实现有误：输入状态已可能不同，且最后的混合器是非线性的。诊断模式保留中间张量，吞吐不作基准。
