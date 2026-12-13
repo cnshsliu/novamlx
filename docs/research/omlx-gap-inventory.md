@@ -18,7 +18,7 @@ oMLX 目录：`patches/mlx_vlm_qwen4_exp_compat/`（17,135 行，22 个含 Metal
 | oMLX | 规模 | 作用 | Swift 状态 | 备注 |
 |---|---|---|---|---|
 | `hc_fused.py`（`fused_forward`，decode/verify） | 1,933 行 | hyper-connection 的 norm/down/up/mix 折成 2–4 次启动 | **已移植** `MLXLMCommon/HyperConnectionFused.swift` | NAX、prefill、稠密路径没移 |
-| `hc_fused.py` 的 `write=`（延迟写回 / NAX） | 同上 | 残差写入延到下一次启动，省一次张量读 | **部分**：`_WN_SOURCE` / `_WND_SOURCE` 与 `forward(_:write:)` 已移植（`5f42d96`，测试 mixed/inject/written 逐位相同），**尚未接进模型**：接线要改 `Qwen4ExpGatedResidual`，让层把 branch 交给下一个模块的 forward | NAX 那半是 M5 专用 |
+| `hc_fused.py` 的 `write=`（延迟写回 / NAX） | 同上 | 残差写入延到下一次启动，省一次张量读 | **部分**：`5f42d96` 内核、`436f03a` 接线。层内 attention → MLP 已使用；跨层延迟写回默认关，`NOVAMLX_QWEN4_HC_WRITE=1` 开 | NAX 那半是 M5 专用 |
 | `qwen35_moe_routed_decode.py` | 1,383 行 | 路由专家 + 共享专家两次启动；含 `_gate_up_topk_kernel`（≤3 行时把 top-k 折进 gate/up） | **已移植** `MoERoutedDecode.swift`；`_gate_up_topk_kernel` 也已移植（`05f1824`，`Qwen4GateUpTopkTests`） | 开关 `NOVAMLX_QWEN4_GATE_UP_TOPK` |
 | `qwen35_moe_router.py` | 805 行 | 路由 gemv + 每行 softmax/top-k/归一化 | **已移植** `MoERouterFused.swift` | 有 1 ulp 分数差，见 `Qwen4FusedRouterTests` |
 | `qwen35_gdn_prework.py`（`_QWEN4_VERIFY_STEP_SOURCE`） | 2,395 行 | GatedDeltaNet 一步折成一个内核（conv/SiLU/qk L2/衰减/状态更新） | **已移植** `Qwen4GDNStepFused.swift` | |
@@ -128,11 +128,9 @@ oMLX 有专门补丁、本仓库有或可能有对应模型的族。规模取自
   2. 分段验证剖析**也在**：`NOVA_Q4_VERIFY_PROF=1`（`Qwen4DFlashTests.swift:150`，
      配 `NOVA_Q4_VERIFY_N` / `NOVA_Q4_CTX` / `NOVA_Q4_VERIFY_MODE` / `NOVA_Q4_VERIFY_MAX`）。
      p1..p15 那张 1/2/4/6/8 行毫秒表**可一键复现**。
-- **这一条里真正缺的只有一件**：没有计数器能证明 `hc_fused write=` 与 `row_exact_gemv`
-  在真实模型上被走到。所以账本里的 `hcWrite=86 / 91` 一类数字**无法由当时的树复现，
-  标记为待复核**（内核本身的逐位测试是有的，在 lm 侧）。已补：
-  `HyperConnectionFused.writeRounds`、`RowExactGemv.traceCount`，E2E 汇总行末尾追加
-  `hcWrite=<轮数> rowExactGemv=<投影数>`。
+- `b3ec74e` 的实测 `hcWrite=1200 / 1880` 统计的是 HC 写回调用，不是轮数，也不能证明跨层延迟写回已启用。那次传入的 `NOVA_Q4_HC_WRITE` 不是有效开关。两种回滚的 `firstDiff` 分别为 26、66，未通过 >100 的断言。
+- 新的 `Qwen4PathTrace` 只在被测迭代期间收集构图调用次数，不是 GPU 完成次数。`hcWrite` 包含层内和跨层，`hcTail` 只计跨层融合成功的子集；`fusedAttention` 计融合注意力调用，`rowExactGemv` 计普通投影个数，4-bit 权重不应命中 GEMV。
+- 对照命令：分别取 `N=0` 和 `N=1`，运行 `NOVAMLX_QWEN4_HC_WRITE=$N NOVA_Q4_DFLASH_E2E=1 Scripts/test-release.sh --filter Qwen4DFlashEndToEndTests`。同时核对 `hcDeferred` 和 `hcTail`，不要仅凭 `hcWrite` 判断。
 - `row_exact_gemv` 此前**没有测试也没有调用点**（`c911fde` 只带进内核，我当时说的
   "附带测试通过"混指了 qmv 的用例）。现在有了：`3d83b4f` 的 `RowExactGemvTests`
   （rows 2/3/4/7/8/16 逐位等于单行乘积；单行、`k % 128 != 0`、rows > 16 一律拒绝）。

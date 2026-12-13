@@ -1,6 +1,6 @@
 import Foundation
 import MLX
-import MLXLLM
+@testable import MLXLLM
 import MLXLMCommon
 import MLXNN
 import NovaMLXCore
@@ -11,6 +11,62 @@ import Testing
 /// drafter on disk and runs only with NOVA_Q4_DFLASH=1.
 @Suite(.serialized)
 struct Qwen4DFlashTests {
+    @Test("Qwen4 projection dispatch keeps plain, mixed and packed weights distinct")
+    func projectionDispatch() throws {
+        var cfg = Qwen4ExpTextConfiguration()
+        cfg.hiddenSize = 512
+        cfg.attentionHeads = 8
+        cfg.kvHeads = 2
+        cfg.headDim = 256
+        let attn = Qwen4ExpAttention(cfg)
+        let x = MLXRandom.normal([3, 512]).asType(.bfloat16)
+        let banks = [4096, 512, 512, 640].map {
+            Linear(weight: MLXRandom.normal([$0, 512]).asType(.bfloat16))
+        }
+        attn.qProj = banks[0]
+        attn.kProj = banks[1]
+        attn.vProj = banks[2]
+        attn.indexer.indexQkProj = banks[3]
+        let trace = Qwen4PathTrace()
+        let plain = try Qwen4PathTrace.$current.withValue(trace) {
+            try #require(attn.projectedTogether(x, rows: 3))
+        }
+        #expect(trace[.gemv] == 4)
+        #expect(Qwen4PathTrace.current == nil)
+        #expect(plain.count == 4)
+        for (out, bank) in zip(plain, banks) {
+            #expect(out.shape == [3, bank.weight.dim(0)])
+            for row in 0..<3 {
+                let slice = row..<(row + 1)
+                #expect(MLX.arrayEqual(out[slice], bank(x[slice])).item(Bool.self))
+            }
+        }
+        attn.qProj = Linear(weight: banks[0].weight, bias: MLXArray.zeros([4096], dtype: .bfloat16))
+        #expect(attn.projectedTogether(x, rows: 3) == nil)
+        let packed = banks.map { QuantizedLinear($0, groupSize: 64, bits: 4) }
+        attn.qProj = packed[0]
+        #expect(attn.projectedTogether(x, rows: 3) == nil)
+        attn.kProj = packed[1]
+        attn.vProj = packed[2]
+        attn.indexer.indexQkProj = packed[3]
+        let quant = try #require(attn.projectedTogether(x, rows: 3))
+        #expect(quant.map(\.shape) == plain.map(\.shape))
+        eval(quant)
+        if Qwen4AttnFused.available {
+            attn.oProj = QuantizedLinear(Linear(weight: attn.oProj.weight.asType(.bfloat16)))
+            let cache = QSAKVCache()
+            let input = x.reshaped([1, 3, 512])
+            let output = Qwen4PathTrace.$current.withValue(trace) {
+                attn(input, mask: .causal, cache: cache, positionIds: nil)
+            }
+            eval(output)
+            #expect(trace[.fusedAttention] == 1)
+            #expect(trace[.gemv] == 4)
+            #expect(cache.offset == 3)
+            #expect(cache.indexKeys?.dim(1) == 3)
+        }
+    }
+
     @Test("Qwen4-35B-A3B targets resolve to the 4-bit drafter, then the BF16 one")
     func candidates() {
         let ids = NovaMLXEngine.dflashDraftCandidates(forMainId: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
@@ -124,15 +180,16 @@ struct Qwen4DFlashEndToEndTests {
                     gaps.add(r.roundMs, r.gapMs); if r.cap == 0 { gaps.dense += 1 }
                     gaps.draft += r.draftMs; gaps.verify += r.verifyMs; gaps.accept += r.acceptMs; gaps.roll += r.rollbackMs
                 }
+                let trace = Qwen4PathTrace()
                 let t0 = Date()
-                let hc0 = HyperConnectionFused.writeRounds, gemv0 = RowExactGemv.traceCount
-                while out.count < steps, let t = it.next() { out.append(t) }
-                gaps.hcWrite = HyperConnectionFused.writeRounds - hc0
-                gaps.rowExactGemv = RowExactGemv.traceCount - gemv0
-                lines.append("roundMs=\(String(format: "%.1f", gaps.round)) gapMs=\(String(format: "%.1f", gaps.gap)) bigGaps=\(gaps.big) dense=\(gaps.dense) draft=\(Int(gaps.draft)) verify=\(Int(gaps.verify)) accept=\(Int(gaps.accept)) roll=\(Int(gaps.roll)) hcWrite=\(gaps.hcWrite) rowExactGemv=\(gaps.rowExactGemv)")
+                Qwen4PathTrace.$current.withValue(trace) {
+                    while out.count < steps, let t = it.next() { out.append(t) }
+                }
                 let dt = Date().timeIntervalSince(t0)
-                var rounds: [String] = []
-                _ = rounds
+                lines.append("roundMs=\(String(format: "%.1f", gaps.round)) gapMs=\(String(format: "%.1f", gaps.gap)) bigGaps=\(gaps.big) dense=\(gaps.dense) draft=\(Int(gaps.draft)) verify=\(Int(gaps.verify)) accept=\(Int(gaps.accept)) roll=\(Int(gaps.roll))"
+                    + " hcDeferred=\(Qwen4ExpDecoderLayer.deferredWriteEnabled) hcWrite=\(trace[.hcWrite]) hcTail=\(trace[.hcTail])"
+                    + " fusedAttention=\(trace[.fusedAttention]) rowExactGemv=\(trace[.gemv])")
+                if !Qwen4ExpDecoderLayer.deferredWriteEnabled { #expect(trace[.hcTail] == 0) }
                 let firstDiff = zip(out, reference).enumerated().first { $0.element.0 != $0.element.1 }?.offset
                 lines.append("replay=\(replay) n=\(out.count) accepted=\(it.totalAccepted)/\(it.totalProposed) "
                     + "tok/s=\(String(format: "%.1f", Double(out.count) / dt)) firstDiff=\(firstDiff.map(String.init) ?? "none")")
@@ -316,10 +373,6 @@ struct Qwen4BlockProfileTests {
 final class GapBox: @unchecked Sendable {
     var round = 0.0, gap = 0.0, big = 0, dense = 0
     var draft = 0.0, verify = 0.0, accept = 0.0, roll = 0.0
-    /// Rounds that took the deferred HC residual write (oMLX `hc_fused write=`).
-    var hcWrite = 0
-    /// Projections that went through the row-exact plain-`Linear` kernel.
-    var rowExactGemv = 0
     func add(_ r: Double, _ g: Double) { round += r; gap += g; if g > 5 { big += 1 } }
 }
 
